@@ -16,19 +16,30 @@ import { logger } from '../../utils/logger'
 export const aicallRouter = Router()
 const ruleExtractor = new RuleExtractor()
 const llmExtractor = new LLMExtractor()
-const sessions = new Map<string, number[]>()
-const publicStrictRateLimiter = (req: any, res: any, next: any) => {
-  const key = req.ip ?? 'unknown'
-  const now = Date.now()
-  const recent = (sessions.get(key) ?? []).filter((t) => now - t < 60_000)
-  if (recent.length >= 12) return res.status(429).json({ error: { code: 'RATE_LIMIT', message: 'Too many demo call requests. Please wait a minute.' } })
-  recent.push(now); sessions.set(key, recent); next()
+// Per-IP sliding-window limits for the public demo endpoints. Each action has its
+// own budget: a single complete call needs ~10 turn/finalize requests, and the
+// tracking page polls afterwards, so one shared 12/min bucket locked callers out.
+function slidingWindowLimiter(max: number, windowMs = 60_000) {
+  const hits = new Map<string, number[]>()
+  return (req: any, res: any, next: any) => {
+    const key = req.ip ?? 'unknown'
+    const now = Date.now()
+    const recent = (hits.get(key) ?? []).filter((t) => now - t < windowMs)
+    if (recent.length >= max) {
+      hits.set(key, recent)
+      return res.status(429).json({ error: { code: 'RATE_LIMIT', message: 'Too many demo call requests. Please wait a minute.' } })
+    }
+    recent.push(now); hits.set(key, recent); next()
+  }
 }
+const callStartLimiter = slidingWindowLimiter(8)
+const callTurnLimiter = slidingWindowLimiter(60)
+const trackingLimiter = slidingWindowLimiter(120)
 const startSchema = aiCallStartSchema
 const turnSchema = aiCallTurnSchema
 const safeSlots = (s: any) => ({ type: s.type, description: s.description, patientCount: s.patientCount, conscious: s.conscious, breathing: s.breathing, lat: s.lat, lng: s.lng, locationText: s.locationText, callerName: s.callerName, callerPhone: s.callerPhone, specialContext: s.specialContext })
 
-aicallRouter.post('/ai-calls/start', publicStrictRateLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/start', callStartLimiter, async (req, res, next) => {
   try {
     const input = startSchema.parse(req.body)
     const { rows } = await pool.query(
@@ -42,7 +53,7 @@ aicallRouter.post('/ai-calls/start', publicStrictRateLimiter, async (req, res, n
   } catch (err) { next(err) }
 })
 
-aicallRouter.post('/ai-calls/:id/turn', publicStrictRateLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/:id/turn', callTurnLimiter, async (req, res, next) => {
   try {
     const input = turnSchema.parse(req.body)
     const { rows } = await pool.query('SELECT id, slots, status FROM call_sessions WHERE id = $1', [req.params.id])
@@ -206,7 +217,7 @@ aicallRouter.post('/ai-calls/:id/turn', publicStrictRateLimiter, async (req, res
   } catch (err) { next(err) }
 })
 
-aicallRouter.post('/ai-calls/:id/finalize', publicStrictRateLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/:id/finalize', callTurnLimiter, async (req, res, next) => {
   try {
     aiCallFinalizeSchema.parse(req.body ?? {})
     const { rows } = await pool.query('SELECT * FROM call_sessions WHERE id = $1', [req.params.id])
@@ -293,14 +304,14 @@ aicallRouter.post('/ai-calls/:id/finalize', publicStrictRateLimiter, async (req,
   } catch (err) { next(err) }
 })
 
-aicallRouter.post('/ai-calls/:id/abandon', publicStrictRateLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/:id/abandon', callTurnLimiter, async (req, res, next) => {
   try {
     await pool.query(`UPDATE call_sessions SET status='failed', updated_at=now() WHERE id=$1 AND status='active'`, [req.params.id])
     res.status(204).end()
   } catch (err) { next(err) }
 })
 
-aicallRouter.get('/track/:token', publicStrictRateLimiter, async (req, res, next) => {
+aicallRouter.get('/track/:token', trackingLimiter, async (req, res, next) => {
   try {
     const hash = hashTrackingToken(req.params.token)
     const { rows } = await pool.query(

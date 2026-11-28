@@ -62,6 +62,10 @@ function MapCenterController({ center }: { center: [number, number] }) {
   return null
 }
 
+// The shell is shared with the public User website (case tracking). Staff
+// navigation only exists in the Control Room build, so hide it elsewhere.
+const isControlRoomBuild = import.meta.env.VITE_APP_ROLE === 'control-room'
+
 const navLinks = [
   ['/control-room', '▦', 'Control Room'],
   ['/delivery-patrol', '🚑', 'Delivery Patrol'],
@@ -97,6 +101,7 @@ export function ControlShell({
             AidFlow<small>EMERGENCY NETWORK</small>
           </span>
         </Link>
+        {isControlRoomBuild ? (<>
         <div className="cr-side-label">OPERATIONS WORKSPACE</div>
         <nav aria-label="Operations Navigation">
           {navLinks.map(([to, icon, label]) => (
@@ -113,8 +118,17 @@ export function ControlShell({
             </NavLink>
           ))}
         </nav>
+        </>) : (
+          <>
+            <div className="cr-side-label">YOUR EMERGENCY</div>
+            <nav aria-label="Navigation">
+              <Link to="/" className="cr-nav"><span className="cr-nav-icon">←</span>Back to AidFlow</Link>
+              <Link to="/emergency" className="cr-nav"><span className="cr-nav-icon">☎</span>New AI call</Link>
+            </nav>
+          </>
+        )}
         <div className="cr-side-bottom">
-          <span className="cr-live-dot" /> Live Control Room Feed
+          <span className="cr-live-dot" /> {isControlRoomBuild ? 'Live Control Room Feed' : 'Live case tracking'}
           <small>College Demonstration Project · Simulated Dispatch & GPS</small>
         </div>
       </aside>
@@ -123,7 +137,7 @@ export function ControlShell({
         <div className="cr-content">
           <div className="cr-page-heading">
             <div>
-              <div className="cr-eyebrow">AIDFLOW EMERGENCY COMMAND CENTER</div>
+              <div className="cr-eyebrow">{isControlRoomBuild ? 'AIDFLOW EMERGENCY COMMAND CENTER' : 'AIDFLOW · LIVE CASE TRACKING'}</div>
               <h1>{title}</h1>
               <p>{subtitle}</p>
             </div>
