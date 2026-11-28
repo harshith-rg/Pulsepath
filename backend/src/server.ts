@@ -5,6 +5,7 @@ import { pool } from './db/pool'
 import { logger } from './utils/logger'
 import { setupSocketIO } from './realtime/socket'
 import { startScheduler, stopScheduler } from './modules/dispatch/scheduler'
+import { startAutopilot, stopAutopilot } from './modules/simulation/autopilot'
 
 const server = http.createServer(app)
 setupSocketIO(server)
@@ -15,6 +16,7 @@ server.listen(env.PORT, async () => {
     await pool.query('SELECT 1')
     logger.info('PostgreSQL connection OK')
     startScheduler(2000)
+    startAutopilot()
   } catch (err) {
     logger.error({ err }, 'Cannot reach PostgreSQL. Check DATABASE_URL, then run "npm run db:reset".')
   }
@@ -23,6 +25,7 @@ server.listen(env.PORT, async () => {
 async function shutdown(signal: string) {
   logger.info(`${signal} received, shutting down...`)
   stopScheduler()
+  stopAutopilot()
   server.close(async () => {
     await pool.end()
     process.exit(0)

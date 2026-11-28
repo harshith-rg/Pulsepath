@@ -5,6 +5,15 @@ import { z } from 'zod'
 dotenv.config({ path: path.resolve(__dirname, '../../.env') })
 dotenv.config()
 
+// z.coerce.boolean() turns any non-empty string (including "false") into true,
+// so parse env booleans explicitly.
+const envBoolean = (fallback: boolean) =>
+  z.preprocess((value) => {
+    if (value === undefined || value === '') return fallback
+    if (typeof value === 'boolean') return value
+    return !['false', '0', 'no', 'off'].includes(String(value).trim().toLowerCase())
+  }, z.boolean())
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -22,7 +31,10 @@ const schema = z.object({
   ROUTING_SPEED_KMH: z.coerce.number().positive().default(35),
   OSRM_URL: z.string().optional().default(''),
   ORS_API_KEY: z.string().optional().default(''),
-  SIMULATION_ENABLED: z.coerce.boolean().default(true),
+  SIMULATION_ENABLED: envBoolean(true),
+  // Simulated ambulance crews accept offers and drive cases to completion (no driver app in this demo).
+  DEMO_AUTOPILOT: envBoolean(true),
+  DEMO_AUTOPILOT_ACCEPT_MS: z.coerce.number().int().nonnegative().default(4000),
   AI_EXTRACTOR: z.enum(['rules', 'llm']).default('rules'),
   TELEPHONY_PROVIDER: z.enum(['simulated'], {
     errorMap: () => ({ message: "Only 'simulated' TELEPHONY_PROVIDER is supported. Real telephony providers are disallowed." }),

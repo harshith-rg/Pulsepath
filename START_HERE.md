@@ -9,9 +9,24 @@
    - `AidFlow_Integrated/.env`
    - `AidFlow_Integrated/backend/.env`
 5. Make sure PostgreSQL is running and the `aidflow` database exists.
-6. If this is a fresh database, run `npm run db:reset` from the `backend` folder once. This resets the demo database. If you are updating an already initialized AidFlow database, do not reset it; use `npm run db:migrate` from `backend` if migrations need applying.
-7. Return to the project root and run `npm run dev`.
-8. Keep that terminal open while using AidFlow.
+6. If this is a fresh database, run `npm run db:reset` from the `backend` folder once. This resets the demo database. If you are updating an already initialized AidFlow database, do not reset it; run `npm run db:migrate` from `backend` to apply new migrations.
+7. Set up the Python routing service (hospital recommendation + A* road routing) from the project root:
+   - Create and activate a virtual environment (`python -m venv .venv`, then `.\.venv\Scripts\Activate.ps1` on Windows or `source .venv/bin/activate` on macOS/Linux).
+   - `pip install -r requirements.txt`
+   - `python scripts/setup_graph.py` once, to download the Bengaluru road network (about 68 MB, needs internet). Without it the backend still works but uses straight-line distance estimates instead of road routes.
+8. With the virtual environment still active, run `npm run dev` from the project root. It starts all four services: User website (5174), Control Room (5173), backend (4000) and Python routing (8000). If Python is not set up, the other three keep running and the backend falls back to straight-line estimates.
+9. Keep that terminal open while using AidFlow.
+
+## What happens after an emergency is reported
+
+This demo has no driver app, so simulated ambulance crews play that role (`DEMO_AUTOPILOT=true` in `backend/.env`, the default):
+
+1. The dispatch engine offers the case to the nearest available demo ambulance.
+2. About 4 seconds later the simulated crew accepts. Hospital recommendation runs at this point.
+3. The ambulance drives to the patient on the map, then to the recommended hospital. The case moves through: assigned → on the way → reached patient → heading to hospital → handed over → completed.
+4. The ambulance is released and becomes available again.
+
+The User tracking page and the Control Room both update live. Set `DEMO_AUTOPILOT=false` to switch the simulated crews off.
 
 ## Open the applications
 

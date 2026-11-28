@@ -34,6 +34,15 @@ export function registerOutboundCallHook(hook: OutboundCallHook) {
   outboundCallHook = hook
 }
 
+// Listeners notified after an offer is committed (used by the demo driver autopilot).
+type OfferListener = (offer: DispatchOffer) => void
+const offerListeners = new Set<OfferListener>()
+
+export function onDispatchOffered(listener: OfferListener): () => void {
+  offerListeners.add(listener)
+  return () => offerListeners.delete(listener)
+}
+
 /**
  * Initiates the dispatch process for a case or transitions to the next available candidate.
  */
@@ -234,6 +243,14 @@ export async function offerNext(caseCodeOrId: string): Promise<DispatchOffer | n
         )
       } catch (err) {
         logger.error({ err }, 'Outbound IVR hook failed')
+      }
+    }
+
+    for (const listener of offerListeners) {
+      try {
+        listener(offerResult)
+      } catch (err) {
+        logger.error({ err }, 'Dispatch offer listener failed')
       }
     }
   }
