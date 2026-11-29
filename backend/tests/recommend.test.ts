@@ -88,7 +88,7 @@ describe('Hospital Recommendation & Bounded Concurrency', () => {
       expect(res.alternatives[0].factors).toContain('critical case with 0 ICU beds (+10)')
     })
 
-    it('penalizes stale capacity telemetry (>60 minutes old)', async () => {
+    it('penalizes stale capacity telemetry (>24 hours old by default)', async () => {
       const freshHosp: HospitalCandidate = {
         ...baseCandidate,
         id: 'fresh-1',
@@ -100,7 +100,7 @@ describe('Hospital Recommendation & Bounded Concurrency', () => {
         ...baseCandidate,
         id: 'stale-1',
         name: 'Stale Telemetry Hospital',
-        last_updated: new Date(Date.now() - 90 * 60 * 1000).toISOString(), // 90 min old (>60m cutoff)
+        last_updated: new Date(Date.now() - 25 * 3600 * 1000).toISOString(), // 25h old (>24h cutoff)
       }
 
       const res = await recommendHospital({
@@ -112,6 +112,34 @@ describe('Hospital Recommendation & Bounded Concurrency', () => {
 
       expect(res.recommended?.hospital.id).toBe('fresh-1')
       const staleAlternative = res.alternatives.find((a) => a.hospital.id === 'stale-1')
+      expect(staleAlternative).toBeDefined()
+      expect(staleAlternative?.factors).toContain('stale capacity telemetry (+5)')
+    })
+
+    it('penalizes capacity telemetry older than 60 minutes (CONTRACT.md §8 alignment)', async () => {
+      const freshHosp: HospitalCandidate = {
+        ...baseCandidate,
+        id: 'fresh-60m',
+        name: 'Fresh 30m Hospital',
+        last_updated: new Date(Date.now() - 30 * 60 * 1000).toISOString(), // 30m old (fresh)
+      }
+
+      const staleHosp: HospitalCandidate = {
+        ...baseCandidate,
+        id: 'stale-75m',
+        name: 'Stale 75m Hospital',
+        last_updated: new Date(Date.now() - 75 * 60 * 1000).toISOString(), // 75m old (>60m cutoff)
+      }
+
+      const res = await recommendHospital({
+        pickup: { lat: 12.9716, lng: 77.5946 },
+        emergencyType: 'cardiac',
+        severity: 'medium',
+        candidates: [staleHosp, freshHosp],
+      })
+
+      expect(res.recommended?.hospital.id).toBe('fresh-60m')
+      const staleAlternative = res.alternatives.find((a) => a.hospital.id === 'stale-75m')
       expect(staleAlternative).toBeDefined()
       expect(staleAlternative?.factors).toContain('stale capacity telemetry (+5)')
     })

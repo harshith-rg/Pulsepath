@@ -51,20 +51,69 @@ export async function startFollowCase(
   const pickup: LatLng = { lat: Number(emg.pickup_lat), lng: Number(emg.pickup_lng) }
 
   // Query ambulance current location
-  const ambRes = await pool.query('SELECT id, lat, lng FROM ambulances WHERE id = $1', [ambulanceId])
-  if (ambRes.rows.length === 0) {
-    throw notFound('Ambulance')
+  let amb: any
+  try {
+    const ambRes = await pool.query('SELECT id, lat, lng, telemetry_source, last_location_at FROM ambulances WHERE id = $1', [ambulanceId])
+    if (ambRes.rows.length === 0) {
+      throw notFound('Ambulance')
+    }
+    amb = ambRes.rows[0]
+  } catch (colErr: any) {
+    if (colErr.code === '42703') {
+      const ambRes = await pool.query('SELECT id, lat, lng FROM ambulances WHERE id = $1', [ambulanceId])
+      if (ambRes.rows.length === 0) {
+        throw notFound('Ambulance')
+      }
+      amb = ambRes.rows[0]
+    } else {
+      throw colErr
+    }
   }
-  const amb = ambRes.rows[0]
+
+  // Telemetry source protection: do not override active driver portal GPS
+  if (amb.telemetry_source === 'driver_portal_gps' && amb.last_location_at) {
+    const ageSec = (Date.now() - new Date(amb.last_location_at).getTime()) / 1000
+    if (ageSec < (env.LOCATION_STALE_SECONDS || 120)) {
+      logger.warn({ ambulanceId }, 'Cannot start simulation: ambulance actively reports driver portal GPS')
+      return { started: false, totalWaypoints: 0, caseId: emg.case_code }
+    }
+  }
   const startLoc: LatLng = {
     lat: amb.lat ? Number(amb.lat) : 12.9716,
     lng: amb.lng ? Number(amb.lng) : 77.5946,
   }
 
   let waypoints: LatLng[] = []
-  if (emg.route_polyline && Array.isArray(emg.route_polyline) && emg.route_polyline.length >= 2) {
-    waypoints = emg.route_polyline
-  } else {
+  let routeData = emg.route_polyline
+  if (typeof routeData === 'string') {
+    try {
+      routeData = JSON.parse(routeData)
+    } catch {
+      routeData = null
+    }
+  }
+
+  if (Array.isArray(routeData) && routeData.length >= 2) {
+    waypoints = routeData.map((pt: any) =>
+      Array.isArray(pt)
+        ? { lat: Number(pt[0]), lng: Number(pt[1]) }
+        : { lat: Number(pt.lat), lng: Number(pt.lng) },
+    )
+  } else if (routeData && typeof routeData === 'object') {
+    const geom =
+      routeData.geometry ||
+      routeData.routeA?.polyline ||
+      routeData.polyline
+    if (Array.isArray(geom) && geom.length >= 2) {
+      waypoints = geom.map((pt: any) =>
+        Array.isArray(pt)
+          ? { lat: Number(pt[0]), lng: Number(pt[1]) }
+          : { lat: Number(pt.lat), lng: Number(pt.lng) },
+      )
+    }
+  }
+
+  if (waypoints.length < 2) {
     // Generate straight-line interpolated path (10 segments)
     const steps = 10
     for (let i = 0; i <= steps; i++) {

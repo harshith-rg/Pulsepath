@@ -129,12 +129,12 @@ export default function AICallMap({ position, status, heading = 'LIVE LOCATION Â
             ))}
             {assignedAmbulance && (
               <>
-                <Polyline
-                  positions={ambulanceRoute?.geometry?.length
-                    ? ambulanceRoute.geometry.map(point => [point.lat, point.lng] as [number, number])
-                    : [[assignedAmbulance.lat, assignedAmbulance.lng], [position.lat, position.lng]]}
-                  pathOptions={{ color: '#fbbf24', weight: 6, opacity: 0.92 }}
-                />
+                {ambulanceRoute?.geometry && ambulanceRoute.geometry.length >= 2 && (
+                  <Polyline
+                    positions={ambulanceRoute.geometry.map(point => [point.lat, point.lng] as [number, number])}
+                    pathOptions={{ color: '#fbbf24', weight: 6, opacity: 0.92 }}
+                  />
+                )}
                 <Marker position={[assignedAmbulance.lat, assignedAmbulance.lng]} icon={ambulanceIcon} zIndexOffset={1000}>
                   <Popup><strong>{assignedAmbulance.name}</strong><br />Assigned to your case<br /><small>Demo position, not live GPS</small></Popup>
                 </Marker>
@@ -163,7 +163,7 @@ export default function AICallMap({ position, status, heading = 'LIVE LOCATION Â
         <div className="acm-route-summary" role="status">
           <div><small>AMBULANCE ROUTE TO YOU</small><strong>{ambulanceRoute.distanceKm.toFixed(1)} km</strong></div>
           <div><small>ESTIMATED ARRIVAL</small><strong>{ambulanceRoute.durationMin} min</strong></div>
-          <p>{ambulanceRoute.source === 'graph' ? "Shortest path calculated with Dijkstra on AidFlow's Bengaluru demo road graph." : "Straight-line fallback estimate; the ambulance location is outside the demo road graph."} Traffic is not included.</p>
+          <p>{ambulanceRoute.source === 'graph' ? "Shortest path calculated with Dijkstra on AidFlow's Bengaluru demo road graph." : ambulanceRoute.source === 'python' || ambulanceRoute.source === 'python_astar' ? "Shortest path calculated with A* on Python OSM road graph." : "Straight-line fallback estimate (30 km/h); road routing unavailable or coordinates outside coverage."} Traffic is not included.</p>
         </div>
       )}
       <div className="acm-legend">

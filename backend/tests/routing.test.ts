@@ -277,4 +277,55 @@ describe('Phase 4: Routing, ETA, and Hospital Recommendation', () => {
       expect(res.body).toHaveProperty('geometry')
     })
   })
+
+  describe('4. Dedicated Route Endpoints & Route A / Route B Integration', () => {
+    it('POST /routing/calculate-routes calculates Route A and Route B standardized at 30 km/h', async () => {
+      const res = await request(app)
+        .post('/routing/calculate-routes')
+        .send({
+          pickup: { lat: 12.9716, lng: 77.5946 },
+          ambulanceLoc: { lat: 12.9352, lng: 77.6245 },
+          hospitalLoc: { lat: 12.925, lng: 77.59 },
+          emergencyType: 'cardiac',
+          severity: 'critical',
+        })
+
+      expect(res.status).toBe(200)
+      expect(res.body.speedKmh).toBe(30)
+      expect(res.body.routeA).toBeDefined()
+      expect(res.body.routeA.origin).toEqual({ lat: 12.9352, lng: 77.6245 })
+      expect(res.body.routeA.destination).toEqual({ lat: 12.9716, lng: 77.5946 })
+      expect(res.body.routeA.distanceKm).toBeGreaterThan(0)
+      expect(res.body.routeA.durationMin).toBeGreaterThan(0)
+      expect(res.body.routeA.polyline.length).toBeGreaterThanOrEqual(2)
+
+      expect(res.body.routeB).toBeDefined()
+      expect(res.body.routeB.origin).toEqual({ lat: 12.9716, lng: 77.5946 })
+      expect(res.body.routeB.destination).toEqual({ lat: 12.925, lng: 77.59 })
+      expect(res.body.routeB.distanceKm).toBeGreaterThan(0)
+      expect(res.body.routeB.durationMin).toBeGreaterThan(0)
+    })
+
+    it('GET /routing/cases/:id/routes returns fresh dynamic routes for emergency case', async () => {
+      // Seed an emergency case in the database with assigned ambulance
+      const emgRes = await request(app)
+        .post('/emergencies')
+        .send({
+          type: 'cardiac',
+          reporterName: 'Routing Tester',
+          reporterPhone: '9876543210',
+          pickup: { lat: 12.9716, lng: 77.5946, address: 'MG Road' },
+        })
+
+      const caseCode = emgRes.body.caseCode || emgRes.body.id
+
+      const res = await request(app)
+        .get(`/routing/cases/${caseCode}/routes`)
+
+      expect(res.status).toBe(200)
+      expect(res.body.caseId).toBe(caseCode)
+      expect(res.body.speedKmh).toBe(30)
+      expect(res.body).toHaveProperty('routeB')
+    })
+  })
 })

@@ -21,20 +21,25 @@ export function calculateGreatCircleKm(from: LatLng, to: LatLng): number {
 
 export class HaversineProvider implements RoutingProvider {
   name = 'haversine' as const
+  readonly isFallback: boolean
+
+  constructor(isFallback = false) {
+    this.isFallback = isFallback
+  }
 
   async route(from: LatLng, to: LatLng): Promise<RouteResult> {
     const gcDist = calculateGreatCircleKm(from, to)
     // Road winding factor 1.3 accounts for urban street grid
     const roadFactor = 1.3
     const distanceKm = Math.round(gcDist * roadFactor * 100) / 100
-    const speedKmh = env.ROUTING_SPEED_KMH || 35
+    const speedKmh = env.ROUTING_SPEED_KMH || 30
     const durationMin = Math.max(1, Math.round((distanceKm / speedKmh) * 60))
 
     return {
       distanceKm,
       durationMin,
       geometry: [from, to],
-      source: 'haversine',
+      source: this.isFallback ? 'haversine_fallback' : 'haversine',
       assumptions: `Estimate, not road-accurate. Calculated via Haversine great-circle distance with a 1.3 road-winding factor at an assumed speed of ${speedKmh} km/h. Does not account for live traffic.`,
     }
   }

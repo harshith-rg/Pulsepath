@@ -29,21 +29,33 @@ export interface AuthResponse {
   user: UserProfile
 }
 
+export interface DriverAmbulanceInfo {
+  id: string
+  label: string
+  vehicleNumber: string
+  status: string
+  lat?: number
+  lng?: number
+}
+
 export interface DispatchOfferDetails {
   attemptId: string
   attemptNo: number
-  emergencyId: string
-  caseCode: string
-  ambulanceId: string
-  driverId: string | null
   expiresAt: string
-  pickup: LatLng
-  emergencyType: string
-  severity: string
-  etaMinutes: number
+  via?: string
+  case?: EmergencyCase
+  emergencyId?: string
+  caseCode?: string
+  ambulanceId?: string
+  driverId?: string | null
+  pickup?: LatLng
+  emergencyType?: string
+  severity?: string
+  etaMinutes?: number
 }
 
 export interface DriverRequestsResponse {
+  ambulance?: DriverAmbulanceInfo | null
   pendingOffer: DispatchOfferDetails | null
   activeCase: EmergencyCase | null
 }
@@ -117,6 +129,12 @@ export interface Api {
 
   // Driver
   getDriverRequests(): Promise<DriverRequestsResponse>
+  sendDriverHeartbeat(payload?: {
+    lat: number
+    lng: number
+    heading?: number | null
+    speedKmh?: number | null
+  }): Promise<{ ok: boolean; ambulanceId?: string; label?: string; lastLocationAt?: string }>
   updateDriverJourney(caseId: string, status: CaseStatus): Promise<{ case: EmergencyCase }>
   acceptDispatch(attemptId: string): Promise<EmergencyCase>
   rejectDispatch(attemptId: string, reason?: string): Promise<{ ok: boolean }>
@@ -135,6 +153,12 @@ export interface Api {
 
   // Hospitals
   listHospitals(): Promise<Hospital[]>
+  getHospitalRecommendations(params: {
+    lat: number
+    lng: number
+    type?: EmergencyTypeId
+    severity?: Severity
+  }): Promise<any>
   getHospitalStatus(id: string): Promise<Hospital>
   updateHospitalStatus(
     id: string,
@@ -250,11 +274,16 @@ const realApi: Api = {
     body: JSON.stringify({ from, to }),
   }),
   // Auth
-  login: (email, password) =>
-    request<AuthResponse>('/auth/login', {
+  login: async (email, password) => {
+    const res = await request<AuthResponse>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
-    }),
+    })
+    if (res?.token) {
+      setStoredToken(res.token)
+    }
+    return res
+  },
   register: (email, password, name, phone) =>
     request<AuthResponse>('/auth/register', {
       method: 'POST',
@@ -296,6 +325,14 @@ const realApi: Api = {
 
   // Driver
   getDriverRequests: () => request<DriverRequestsResponse>('/driver/requests'),
+  sendDriverHeartbeat: (payload = { lat: 0, lng: 0 }) =>
+    request<{ ok: boolean; ambulanceId?: string; label?: string; lastLocationAt?: string }>(
+      '/driver/heartbeat',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
   updateDriverJourney: (caseId, status) =>
     request<{ case: EmergencyCase }>(`/driver/cases/${encodeURIComponent(caseId)}/status`, {
       method: 'PATCH',
@@ -329,6 +366,14 @@ const realApi: Api = {
 
   // Hospitals
   listHospitals: () => request<Hospital[]>('/hospitals'),
+  getHospitalRecommendations: (params) => {
+    const qs = new URLSearchParams()
+    qs.set('lat', String(params.lat))
+    qs.set('lng', String(params.lng))
+    if (params.type) qs.set('type', params.type)
+    if (params.severity) qs.set('severity', params.severity)
+    return request<any>(`/hospitals/recommend?${qs.toString()}`)
+  },
   getHospitalStatus: (id) => request<Hospital>(`/hospitals/${encodeURIComponent(id)}/status`),
   updateHospitalStatus: (id, payload) =>
     request<Hospital>(`/hospitals/${encodeURIComponent(id)}/status`, {

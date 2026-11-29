@@ -298,6 +298,7 @@ export async function assignEmergencyCase(
   actor: ActorInfo
 ): Promise<EmergencyCase> {
   return withTransaction(async (client) => {
+    // Lock Level 1: emergencies FOR UPDATE
     const caseRes = await client.query(
       'SELECT id, case_code, status FROM emergencies WHERE case_code = $1 OR id::text = $1 FOR UPDATE',
       [caseCodeOrId]
@@ -306,6 +307,17 @@ export async function assignEmergencyCase(
       throw notFound('Emergency case')
     }
 
+    const emergency = caseRes.rows[0]
+
+    // Lock Level 2: cancel pending dispatch attempts for this emergency
+    await client.query(
+      `UPDATE dispatch_attempts
+       SET outcome = 'rejected', responded_at = now()
+       WHERE emergency_id = $1 AND outcome = 'pending'`,
+      [emergency.id]
+    )
+
+    // Lock Level 3: ambulances FOR UPDATE
     const ambRes = await client.query(
       'SELECT id, status, label FROM ambulances WHERE id = $1 FOR UPDATE',
       [ambulanceId]
@@ -318,16 +330,6 @@ export async function assignEmergencyCase(
     if (amb.status !== 'available') {
       throw conflict(`Ambulance ${amb.label} is currently ${amb.status} and cannot be assigned.`)
     }
-
-    const emergency = caseRes.rows[0]
-
-    // Cancel any pending attempt for this case
-    await client.query(
-      `UPDATE dispatch_attempts
-       SET outcome = 'rejected', responded_at = now()
-       WHERE emergency_id = $1 AND outcome = 'pending'`,
-      [emergency.id]
-    )
 
     // Mark ambulance busy
     await client.query("UPDATE ambulances SET status = 'busy', updated_at = now() WHERE id = $1", [

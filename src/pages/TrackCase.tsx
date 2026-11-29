@@ -190,17 +190,34 @@ export default function TrackCase() {
   useEffect(() => {
     let alive = true
     const ambulance = data?.ambulance
+    const status = data?.status
+
     if (!data?.pickup || !ambulance || !Number.isFinite(ambulance.lat) || !Number.isFinite(ambulance.lng)) {
       setAmbulanceRoute(null)
       return
     }
-    api.getAmbulanceRoute(
-      { lat: ambulance.lat as number, lng: ambulance.lng as number },
-      { lat: data.pickup.lat, lng: data.pickup.lng },
-    ).then((route) => { if (alive) setAmbulanceRoute(route) })
-      .catch(() => { if (alive) setAmbulanceRoute(null) })
+
+    if (status === 'assigned' || status === 'en_route') {
+      // Route A: Ambulance to Patient Scene
+      api.getAmbulanceRoute(
+        { lat: ambulance.lat as number, lng: ambulance.lng as number },
+        { lat: data.pickup.lat, lng: data.pickup.lng },
+      ).then((route) => { if (alive) setAmbulanceRoute(route) })
+        .catch(() => { if (alive) setAmbulanceRoute(null) })
+    } else if (status === 'heading_to_hospital' && data.hospital && Number.isFinite(data.hospital.lat) && Number.isFinite(data.hospital.lng)) {
+      // Route B: Ambulance / Patient to Receiving Hospital
+      api.getAmbulanceRoute(
+        { lat: ambulance.lat as number, lng: ambulance.lng as number },
+        { lat: data.hospital.lat, lng: data.hospital.lng },
+      ).then((route) => { if (alive) setAmbulanceRoute(route) })
+        .catch(() => { if (alive) setAmbulanceRoute(null) })
+    } else {
+      // reached_patient, handed_over, completed, cancelled -> no active navigation line
+      setAmbulanceRoute(null)
+    }
+
     return () => { alive = false }
-  }, [data?.id, data?.ambulance?.lat, data?.ambulance?.lng, data?.pickup?.lat, data?.pickup?.lng])
+  }, [data?.id, data?.status, data?.ambulance?.lat, data?.ambulance?.lng, data?.pickup?.lat, data?.pickup?.lng, data?.hospital?.lat, data?.hospital?.lng])
 
   // Clock used only for the "still searching" warning.
   useEffect(() => {
@@ -470,14 +487,30 @@ export default function TrackCase() {
                   <div className="af-note">Contact: <strong>{data.reporterPhone}</strong></div>
                 </div>
                 <div className="er-info-box">
-                  <div className="k">Estimated arrival</div>
+                  <div className="k">
+                    {data.status === 'heading_to_hospital'
+                      ? 'Transit to Hospital'
+                      : data.status === 'reached_patient'
+                      ? 'Status on Scene'
+                      : data.status === 'handed_over' || data.status === 'completed'
+                      ? 'Final Status'
+                      : 'Estimated arrival'}
+                  </div>
                   <div className="v eta">
-                    {data.etaMinutes !== undefined
+                    {data.status === 'reached_patient'
+                      ? 'On Scene'
+                      : data.status === 'handed_over' || data.status === 'completed'
+                      ? 'Arrived'
+                      : ambulanceRoute
+                      ? `~${ambulanceRoute.durationMin} min (${ambulanceRoute.distanceKm.toFixed(1)} km)`
+                      : data.etaMinutes !== undefined
                       ? `~${data.etaMinutes} min`
                       : '—'}
                   </div>
                   <div className="af-note">
-                    Estimate only. Does not include live traffic.
+                    {ambulanceRoute?.source === 'haversine_fallback' || data.etaSource === 'haversine_fallback'
+                      ? '⚠️ Straight-line fallback estimate (road routing unavailable).'
+                      : 'Estimate at 30 km/h demo speed. Does not include live traffic.'}
                   </div>
                 </div>
 

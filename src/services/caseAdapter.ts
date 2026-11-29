@@ -96,8 +96,14 @@ export function emergencyCaseToRecord(c: EmergencyCase): EmergencyRecord {
         driverPhone: 'Simulated Driver Line',
         type: 'Advanced Life Support (ALS)',
         status: 'On assignment',
-        lat: c.pickup.lat + 0.005,
-        lng: c.pickup.lng + 0.005,
+        lat:
+          c.ambulance.lat != null && Number.isFinite(c.ambulance.lat)
+            ? c.ambulance.lat
+            : c.pickup.lat + 0.005,
+        lng:
+          c.ambulance.lng != null && Number.isFinite(c.ambulance.lng)
+            ? c.ambulance.lng
+            : c.pickup.lng + 0.005,
         zone: 'Assigned Operational Zone',
       }
     : null
@@ -107,7 +113,12 @@ export function emergencyCaseToRecord(c: EmergencyCase): EmergencyRecord {
         id: c.hospital.id,
         name: c.hospital.name,
         address: c.hospital.address || 'Bangalore, Karnataka',
-        distanceKm: 0,
+        distanceKm:
+          c.routeDistanceKm != null
+            ? Number(c.routeDistanceKm)
+            : c.routeB?.distanceKm != null
+            ? Number(c.routeB.distanceKm)
+            : 0,
         reason: c.hospitalReason || 'Nearest specialized facility',
         phone: c.hospital.phone,
         beds: c.hospital.beds ?? null,
@@ -143,6 +154,7 @@ export function emergencyCaseToRecord(c: EmergencyCase): EmergencyRecord {
     hospital,
     assignedAmbulance,
     status: uiStatus,
+    rawStatus: c.status,
     createdAt: c.createdAt,
     timeString: new Date(c.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     history: (c.history || []).map((h) => ({
@@ -153,5 +165,10 @@ export function emergencyCaseToRecord(c: EmergencyCase): EmergencyRecord {
     etaMinutes: c.etaMinutes || 5,
     isSimulatedMovementActive: false,
     simulatedProgress: 0,
+    routePolyline: c.routePolyline,
+    routeA: c.routeA,
+    routeB: c.routeB,
+    routeDistanceKm: c.routeDistanceKm,
+    etaSource: c.etaSource,
   }
 }

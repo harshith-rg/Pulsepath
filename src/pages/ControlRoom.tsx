@@ -520,22 +520,36 @@ export default function ControlRoom() {
               )
             })}
 
-            {/* Route Polyline connecting assigned ambulances to their patient */}
+            {/* Route Polyline connecting assigned ambulances to their patient or hospital */}
             {emergencies
               .filter((e) => e.assignedAmbulance && e.status !== 'COMPLETED' && e.status !== 'CANCELLED')
               .map((e) => {
-                const amb = e.assignedAmbulance!
+                const rawSt = e.rawStatus
+                let positions: [number, number][] | null = null
+
+                if (rawSt === 'heading_to_hospital') {
+                  // Route B: From patient pickup scene to receiving hospital
+                  positions = e.routeB?.polyline && e.routeB.polyline.length >= 2 ? e.routeB.polyline : null
+                } else if (rawSt === 'assigned' || rawSt === 'en_route') {
+                  // Route A: From ambulance origin to patient pickup scene
+                  positions = e.routeA?.polyline && e.routeA.polyline.length >= 2 ? e.routeA.polyline : (e.routePolyline && e.routePolyline.length >= 2 ? e.routePolyline : null)
+                } else if (rawSt === 'reached_patient' || rawSt === 'handed_over') {
+                  // Arrived on scene or patient handed over: navigation is dormant
+                  positions = null
+                } else {
+                  // Fallback for legacy state before rawStatus hydration
+                  positions = e.routePolyline && e.routePolyline.length >= 2 ? e.routePolyline : null
+                }
+
+                if (!positions || positions.length < 2) return null
+
                 return (
                   <Polyline
                     key={`route-${e.id}`}
-                    positions={[
-                      [amb.lat, amb.lng],
-                      [e.location.lat, e.location.lng],
-                    ]}
+                    positions={positions}
                     pathOptions={{
-                      color: e.severity === 'Critical' ? '#e11d2e' : '#38bdf8',
+                      color: rawSt === 'heading_to_hospital' ? '#10b981' : e.severity === 'Critical' ? '#e11d2e' : '#38bdf8',
                       weight: 4,
-                      dashArray: '8, 8',
                     }}
                   />
                 )
@@ -952,13 +966,14 @@ export default function ControlRoom() {
                 </div>
 
                 <div className="dossier-card">
-                  <h4>Hospital Destination</h4>
+                  <h4>Hospital Destination &amp; Recommendation</h4>
                   {selectedEmergency.hospital ? (
                     <>
                       <p><b>Hospital:</b> {selectedEmergency.hospital.name}</p>
-                      <p><b>Distance:</b> {selectedEmergency.hospital.distanceKm} km</p>
-                      <p><b>Reason:</b> {selectedEmergency.hospital.reason}</p>
-                      <p><b>Emergency Ward Phone:</b> {selectedEmergency.hospital.phone}</p>
+                      <p><b>Route Distance:</b> {selectedEmergency.routeDistanceKm != null ? `${selectedEmergency.routeDistanceKm.toFixed(2)} km` : selectedEmergency.hospital.distanceKm ? `${selectedEmergency.hospital.distanceKm} km` : 'Calculated via routing'}</p>
+                      <p><b>Recommendation Rationale:</b> {selectedEmergency.hospital.reason}</p>
+                      <p><b>Routing Engine:</b> {selectedEmergency.etaSource === 'haversine_fallback' ? '⚠️ Haversine Fallback (Straight Line)' : selectedEmergency.etaSource || 'Road Graph A* (30 km/h)'}</p>
+                      <p><b>Emergency Ward Phone:</b> {selectedEmergency.hospital.phone || 'Standard ER Desk'}</p>
                     </>
                   ) : (
                     <p>No hospital allocated yet.</p>

@@ -106,6 +106,7 @@ export class PythonProvider implements RoutingProvider {
     const estimate = await new HaversineProvider().route(from, to)
     return {
       ...estimate,
+      source: 'haversine_fallback',
       assumptions: `Python A* routing unavailable (${reason}); ${estimate.assumptions}`,
     }
   }

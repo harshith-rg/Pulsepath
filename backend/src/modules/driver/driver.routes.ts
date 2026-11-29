@@ -113,7 +113,7 @@ driverRouter.patch(
            FROM emergencies e
            LEFT JOIN ambulances a ON e.assigned_ambulance_id = a.id
            WHERE e.case_code = $1 OR e.id::text = $1
-           FOR UPDATE`,
+           FOR UPDATE OF e`,
           [caseCodeOrId]
         )
 
@@ -157,6 +157,138 @@ driverRouter.patch(
       })
 
       res.json(updatedCase)
+    } catch (err) {
+      next(err)
+    }
+  }
+)
+
+const driverHeartbeatSchema = z.object({
+  lat: z
+    .number()
+    .finite()
+    .min(12.834, 'Latitude outside Bengaluru service area (12.8340 to 13.1437)')
+    .max(13.1437, 'Latitude outside Bengaluru service area (12.8340 to 13.1437)'),
+  lng: z
+    .number()
+    .finite()
+    .min(77.4601, 'Longitude outside Bengaluru service area (77.4601 to 77.7840)')
+    .max(77.784, 'Longitude outside Bengaluru service area (77.4601 to 77.7840)'),
+  heading: z.number().finite().min(0).max(360).optional().nullable(),
+  speedKmh: z.number().finite().min(0).max(200).optional().nullable(),
+  ambulanceId: z.string().uuid().optional(),
+})
+
+// POST /driver/heartbeat: authenticated GPS heartbeat from driver portal
+driverRouter.post(
+  '/driver/heartbeat',
+  requireAuth,
+  requireRole('driver', 'admin'),
+  validate({ body: driverHeartbeatSchema }),
+  async (req, res, next) => {
+    try {
+      const { lat, lng, heading, speedKmh, ambulanceId: reqAmbulanceId } = req.body
+      const actor = req.user!
+
+      // 1. Ownership & ambulance identification
+      let ambRes
+      if (actor.role === 'admin' && reqAmbulanceId) {
+        ambRes = await pool.query('SELECT * FROM ambulances WHERE id = $1', [reqAmbulanceId])
+      } else {
+        ambRes = await pool.query('SELECT * FROM ambulances WHERE driver_id = $1', [actor.id])
+      }
+
+      if (ambRes.rows.length === 0) {
+        if (actor.role === 'admin') {
+          throw notFound('Ambulance')
+        }
+        throw forbidden('No ambulance is assigned to your driver account.')
+      }
+
+      const amb = ambRes.rows[0]
+      if (reqAmbulanceId && reqAmbulanceId !== amb.id && actor.role !== 'admin') {
+        throw forbidden('You are not authorized to update telemetry for this ambulance.')
+      }
+
+      // 2. Database update: mandatory coordinates, server-assigned timestamp and telemetry_source
+      let updatedAmb: any
+      try {
+        const updateRes = await pool.query(
+          `UPDATE ambulances
+           SET lat = $1, lng = $2,
+               heading = $3, speed_kmh = $4,
+               telemetry_source = 'driver_portal_gps',
+               last_location_at = now(),
+               last_location_seq = last_location_seq + 1,
+               updated_at = now()
+           WHERE id = $5
+           RETURNING id, label, vehicle_number, status, lat, lng, heading, speed_kmh, last_location_at, last_location_seq, telemetry_source`,
+          [lat, lng, heading ?? null, speedKmh ?? null, amb.id]
+        )
+        updatedAmb = updateRes.rows[0]
+      } catch (colErr: any) {
+        if (colErr.code === '42703') {
+          const updateRes = await pool.query(
+            `UPDATE ambulances
+             SET lat = $1, lng = $2,
+                 heading = $3, speed_kmh = $4,
+                 last_location_at = now(),
+                 last_location_seq = last_location_seq + 1,
+                 updated_at = now()
+             WHERE id = $5
+             RETURNING id, label, vehicle_number, status, lat, lng, heading, speed_kmh, last_location_at, last_location_seq`,
+            [lat, lng, heading ?? null, speedKmh ?? null, amb.id]
+          )
+          updatedAmb = { ...updateRes.rows[0], telemetry_source: 'driver_portal_gps' }
+        } else {
+          throw colErr
+        }
+      }
+
+      // 3. Lookup active emergency case
+      const activeCaseRes = await pool.query(
+        `SELECT case_code FROM emergencies
+         WHERE assigned_ambulance_id = $1
+           AND status IN ('assigned', 'en_route', 'reached_patient', 'heading_to_hospital')
+         LIMIT 1`,
+        [amb.id]
+      )
+      const activeCaseCode = activeCaseRes.rows[0]?.case_code
+
+      // 4. Emit location payload to realtime rooms
+      const locationPayload = {
+        ambulanceId: amb.id,
+        lat,
+        lng,
+        heading: heading ?? null,
+        speedKmh: speedKmh ?? null,
+        timestamp: updatedAmb.last_location_at ? new Date(updatedAmb.last_location_at).toISOString() : new Date().toISOString(),
+        isStale: false,
+        telemetrySource: 'driver_portal_gps',
+        simulated: false,
+      }
+
+      emitToRoom('role:admin', 'ambulance:location', locationPayload)
+      if (activeCaseCode) {
+        emitToRoom(`case:${activeCaseCode}`, 'ambulance:location', locationPayload)
+      }
+
+      res.json({
+        success: true,
+        ambulance: {
+          id: updatedAmb.id,
+          label: updatedAmb.label,
+          vehicleNumber: updatedAmb.vehicle_number,
+          status: updatedAmb.status,
+          lat: updatedAmb.lat,
+          lng: updatedAmb.lng,
+          heading: updatedAmb.heading,
+          speedKmh: updatedAmb.speed_kmh,
+          lastLocationAt: updatedAmb.last_location_at ? new Date(updatedAmb.last_location_at).toISOString() : undefined,
+          lastLocationSeq: Number(updatedAmb.last_location_seq || 0),
+          telemetrySource: updatedAmb.telemetry_source || 'driver_portal_gps',
+        },
+      })
     } catch (err) {
       next(err)
     }

@@ -71,7 +71,7 @@ describe('PythonProvider', () => {
 
     const result = await new PythonProvider().route(FROM, TO)
 
-    expect(result.source).toBe('haversine')
+    expect(result.source).toBe('haversine_fallback')
     expect(result.distanceKm).toBeGreaterThan(0)
     expect(result.durationMin).toBeGreaterThanOrEqual(1)
     expect(result.assumptions).toContain('Python A* routing unavailable')
@@ -83,7 +83,7 @@ describe('PythonProvider', () => {
 
     const result = await new PythonProvider().route(FROM, TO)
 
-    expect(result.source).toBe('haversine')
+    expect(result.source).toBe('haversine_fallback')
     expect(result.assumptions).toContain('service unreachable')
   })
 
@@ -94,7 +94,7 @@ describe('PythonProvider', () => {
 
     const result = await new PythonProvider().route(FROM, TO)
 
-    expect(result.source).toBe('haversine')
+    expect(result.source).toBe('haversine_fallback')
     expect(result.assumptions).toContain('request timed out')
   })
 
@@ -111,7 +111,7 @@ describe('PythonProvider', () => {
 
     const result = await new PythonProvider().route(FROM, TO)
 
-    expect(result.source).toBe('haversine')
+    expect(result.source).toBe('haversine_fallback')
     expect(result.assumptions).toContain('unexpected response')
   })
 
@@ -120,7 +120,7 @@ describe('PythonProvider', () => {
 
     const result = await new PythonProvider().route(FROM, TO)
 
-    expect(result.source).toBe('haversine')
+    expect(result.source).toBe('haversine_fallback')
     expect(result.assumptions).toContain('invalid JSON')
   })
 
@@ -131,7 +131,7 @@ describe('PythonProvider', () => {
     const result = await new PythonProvider().route(FROM, TO)
 
     expect(fetchSpy).not.toHaveBeenCalled()
-    expect(result.source).toBe('haversine')
+    expect(result.source).toBe('haversine_fallback')
     expect(result.assumptions).toContain('not configured')
   })
 

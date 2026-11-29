@@ -44,12 +44,27 @@ export function isAutopilotEnabled(): boolean {
   return env.SIMULATION_ENABLED && env.DEMO_AUTOPILOT && env.NODE_ENV !== 'test'
 }
 
-/** Refresh the GPS timestamp of idle simulated ambulances so they stay dispatchable. */
+/** Refresh the GPS timestamp of idle simulated ambulances so they stay dispatchable without overwriting driver portal GPS. */
 export async function refreshIdleFleet(): Promise<number> {
-  const res = await pool.query(
-    `UPDATE ambulances SET last_location_at = now()
-     WHERE is_test = TRUE AND status = 'available' AND lat IS NOT NULL AND lng IS NOT NULL`,
-  )
+  let res
+  try {
+    res = await pool.query(
+      `UPDATE ambulances SET last_location_at = now()
+       WHERE is_test = TRUE
+         AND status = 'available'
+         AND (telemetry_source IS NULL OR telemetry_source != 'driver_portal_gps')
+         AND lat IS NOT NULL AND lng IS NOT NULL`,
+    )
+  } catch (err: any) {
+    if (err.code === '42703') {
+      res = await pool.query(
+        `UPDATE ambulances SET last_location_at = now()
+         WHERE is_test = TRUE AND status = 'available' AND lat IS NOT NULL AND lng IS NOT NULL`,
+      )
+    } else {
+      throw err
+    }
+  }
   return res.rowCount ?? 0
 }
 
@@ -168,9 +183,38 @@ async function runJourney(caseCode: string): Promise<void> {
 
     if (!(await advance(caseCode, 'reached_patient', 'heading_to_hospital',
       `Patient on board, heading to ${row.hospital_name ?? 'the recommended hospital'}`))) return
-    const toHospital = validPolyline(row.route_polyline)
-      ? downsample((row.route_polyline as LatLng[]).map((p) => ({ lat: Number(p.lat), lng: Number(p.lng) })))
-      : row.h_lat != null ? downsample(straightLine(pickup, { lat: Number(row.h_lat), lng: Number(row.h_lng) })) : []
+    let bPoints: LatLng[] = []
+    let polyData = row.route_polyline
+    if (typeof polyData === 'string') {
+      try {
+        polyData = JSON.parse(polyData)
+      } catch {
+        polyData = null
+      }
+    }
+
+    if (
+      polyData?.routeB?.polyline &&
+      Array.isArray(polyData.routeB.polyline) &&
+      polyData.routeB.polyline.length >= 2
+    ) {
+      bPoints = polyData.routeB.polyline.map((p: any) =>
+        Array.isArray(p)
+          ? { lat: Number(p[0]), lng: Number(p[1]) }
+          : { lat: Number(p.lat), lng: Number(p.lng) },
+      )
+    } else if (validPolyline(polyData)) {
+      bPoints = (polyData as LatLng[]).map((p) => ({
+        lat: Number(p.lat),
+        lng: Number(p.lng),
+      }))
+    } else if (row.h_lat != null) {
+      bPoints = straightLine(pickup, {
+        lat: Number(row.h_lat),
+        lng: Number(row.h_lng),
+      })
+    }
+    const toHospital = bPoints.length ? downsample(bPoints) : []
     if (toHospital.length) await driveAlong(ambulanceId, toHospital)
 
     if (!(await advance(caseCode, 'heading_to_hospital', 'handed_over', 'Patient handed over to the hospital team'))) return

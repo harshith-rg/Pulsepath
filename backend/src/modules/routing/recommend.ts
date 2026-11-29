@@ -59,6 +59,7 @@ export interface RecommendationInput {
   severity: Severity
   candidates?: HospitalCandidate[]
   client?: PoolClient
+  staleThresholdMs?: number
 }
 
 export interface ScoredHospital {
@@ -149,7 +150,11 @@ export async function recommendHospital(
   const requiredSpecs =
     SPECIALTY_REQUIREMENTS[emergencyType] || ['general']
 
-  const STALE_DATA_THRESHOLD_MS = 60 * 60 * 1000
+  const staleMinutes =
+    env.HOSPITAL_STALE_MINUTES ??
+    (env.HOSPITAL_STALE_HOURS ? env.HOSPITAL_STALE_HOURS * 60 : 60)
+  const STALE_DATA_THRESHOLD_MS =
+    input.staleThresholdMs ?? staleMinutes * 60 * 1000
   const staleCutoff = Date.now() - STALE_DATA_THRESHOLD_MS
 
   const filteredOut: {
@@ -265,10 +270,12 @@ export async function recommendHospital(
           { err, hospitalId: candidate.id },
           'Routing provider threw error; falling back to haversine',
         )
-        route = await new HaversineProvider().route(pickup, {
+        const fallbackProvider = new HaversineProvider(true)
+        route = await fallbackProvider.route(pickup, {
           lat: candidate.lat,
           lng: candidate.lng,
         })
+        route.source = 'haversine_fallback'
       }
 
       const factors: string[] = []

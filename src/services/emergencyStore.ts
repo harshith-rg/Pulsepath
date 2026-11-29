@@ -1,5 +1,5 @@
 import hospitalDirectory from '../data/hospital_directory.json'
-import { EMERGENCY_TYPES, type EmergencyTypeId } from '../types/contract'
+import { EMERGENCY_TYPES, type EmergencyTypeId, type CaseStatus } from '../types/contract'
 
 export type EmergencyStatus =
   | 'NEW'
@@ -73,6 +73,7 @@ export interface EmergencyRecord {
   hospital: HospitalInfo | null
   assignedAmbulance: AmbulanceUnit | null
   status: EmergencyStatus
+  rawStatus?: CaseStatus
   createdAt: string
   timeString: string
   acknowledgedAt?: string
@@ -82,6 +83,11 @@ export interface EmergencyRecord {
   isSimulatedMovementActive?: boolean
   simulatedProgress?: number // 0 to 100
   etaMinutes?: number
+  routePolyline?: [number, number][]
+  routeA?: any
+  routeB?: any
+  routeDistanceKm?: number
+  etaSource?: string
 }
 
 const STORAGE_KEY = 'aidflow-control-reports-v2'

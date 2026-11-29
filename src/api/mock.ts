@@ -417,6 +417,16 @@ export const mockApi: Api = {
     }
   },
 
+  async sendDriverHeartbeat(_payload = { lat: 0, lng: 0 }) {
+    await sleep(50)
+    return {
+      ok: true,
+      ambulanceId: 'AMB-01',
+      label: 'Unit 01',
+      lastLocationAt: new Date().toISOString(),
+    }
+  },
+
   async updateDriverJourney(caseId, status) {
     await sleep(100)
     const c = await this.getCase(caseId)
@@ -449,6 +459,22 @@ export const mockApi: Api = {
 
   async updateAmbulanceLocation(_payload) {
     return { applied: true }
+  },
+
+  async getHospitalRecommendations(params: { lat: number; lng: number }) {
+    await sleep(100)
+    const list = await loadHospitals()
+    const top = list[0]
+    return {
+      recommended: top,
+      alternatives: list.slice(1, 3),
+      reason: 'Recommended facility nearest to incident',
+      distanceKm: 3.5,
+      etaMinutes: 7,
+      etaSource: 'mock',
+      geometry: [{ lat: params.lat, lng: params.lng }, { lat: top?.lat || 12.97, lng: top?.lng || 77.59 }],
+      filteredOut: [],
+    }
   },
 
   async getHospitalStatus(id) {

@@ -2,7 +2,13 @@ import type { LatLng } from '../../types/contract'
 
 export type { LatLng }
 
-export type RoutingProviderType = 'haversine' | 'graph' | 'osrm' | 'ors' | 'python'
+export type RoutingProviderType =
+  | 'haversine'
+  | 'haversine_fallback'
+  | 'graph'
+  | 'osrm'
+  | 'ors'
+  | 'python'
 
 export interface RouteResult {
   distanceKm: number
