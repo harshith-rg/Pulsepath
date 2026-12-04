@@ -291,6 +291,8 @@ describe('Phase 5: Dispatch Engine & Concurrency', () => {
   })
 
   it('Concurrency: Accept vs. Rejection on same offer results in exactly one winner and one 409', async () => {
+    // Isolate from ambulances left available by earlier tests so this test's own ambulance gets the offer.
+    await pool.query("UPDATE ambulances SET status = 'offline' WHERE status = 'available'")
     const d9 = await seedUser({ email: 'driver9@aidflow.demo', role: 'driver', name: 'Driver Nine' })
     const ambId = await seedAmbulance({ label: 'AMB-RACE-02', lat: 12.92, lng: 77.56, driverId: d9.id })
 
