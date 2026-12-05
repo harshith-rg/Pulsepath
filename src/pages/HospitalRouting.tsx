@@ -5,9 +5,10 @@ import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import './hospital-routing.css'
 import { ControlShell } from './ControlRoom'
-import { api, type HospitalNeed, type HospitalRecommendationResult } from '../api/client'
+import { api, type HospitalNeed, type HospitalRecommendationResult, type RecommendedHospitalOption } from '../api/client'
 import { defaultNeedsForCase } from '../components/HospitalRecommendationPanel'
 import { createAmbulanceDivIcon, createHospitalDivIcon } from '../components/map/svgMarkers'
+import { onSocketEvent } from '../realtime/socket'
 import type { EmergencyCase, Hospital, LatLng } from '../types/contract'
 
 const CAPABILITY_OPTIONS: Array<{ id: HospitalNeed; label: string }> = [
@@ -21,6 +22,13 @@ const CAPABILITY_OPTIONS: Array<{ id: HospitalNeed; label: string }> = [
 ]
 
 const BENGALURU_DEFAULT: LatLng = { lat: 12.9716, lng: 77.5946 }
+
+const PICKUP_PRESETS: Array<{ name: string; lat: number; lng: number }> = [
+  { name: 'Indiranagar 100 Feet Rd', lat: 12.9716, lng: 77.6412 },
+  { name: 'Defence Colony Metro', lat: 12.9782, lng: 77.6441 },
+  { name: 'CMH Road Corner', lat: 12.9789, lng: 77.6384 },
+  { name: 'Koramangala 80 Ft Rd', lat: 12.9352, lng: 77.6245 },
+]
 
 const pickupPinIcon = L.divIcon({
   className: '',
@@ -87,17 +95,21 @@ function MapController({
   center,
   fitNonce,
   recentreNonce,
+  useCenterNonce,
   isFullscreen,
   reduceMotion,
   onPickPoint,
+  onUseMapCenter,
 }: {
   polyline: [number, number][]
   center: LatLng
   fitNonce: number
   recentreNonce: number
+  useCenterNonce: number
   isFullscreen: boolean
   reduceMotion: boolean
   onPickPoint: (pt: LatLng) => void
+  onUseMapCenter: (pt: LatLng) => void
 }) {
   const map = useMap()
 
@@ -130,12 +142,24 @@ function MapController({
     }
   }, [map, center.lat, center.lng, recentreNonce, reduceMotion])
 
+  useEffect(() => {
+    if (useCenterNonce > 0) {
+      const c = map.getCenter()
+      onUseMapCenter({ lat: c.lat, lng: c.lng })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [useCenterNonce])
+
   return null
 }
 
 export default function HospitalRouting() {
   const [searchParams] = useSearchParams()
   const initialCaseId = searchParams.get('caseId')
+
+  const [activeTab, setActiveTab] = useState<'recommend' | 'hospitals' | 'overview'>('recommend')
+  const [hospSearch, setHospSearch] = useState<string>('')
+  const [hospSort, setHospSort] = useState<'name' | 'beds' | 'icu'>('name')
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -154,10 +178,16 @@ export default function HospitalRouting() {
   const [motionNotice, setMotionNotice] = useState<string | null>(null)
   const [showAbout, setShowAbout] = useState<boolean>(false)
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false)
+  const [serviceStatus, setServiceStatus] = useState<'checking' | 'online' | 'offline'>('checking')
 
   const [cases, setCases] = useState<EmergencyCase[]>([])
   const [selectedCaseId, setSelectedCaseId] = useState<string>(initialCaseId || '')
   const [pickup, setPickup] = useState<LatLng>(BENGALURU_DEFAULT)
+  const [latInput, setLatInput] = useState<string>(BENGALURU_DEFAULT.lat.toFixed(6))
+  const [lngInput, setLngInput] = useState<string>(BENGALURU_DEFAULT.lng.toFixed(6))
+  const [pickupLabel, setPickupLabel] = useState<string>('Bengaluru')
+  const [coordError, setCoordError] = useState<string | null>(null)
+  const [useCenterNonce, setUseCenterNonce] = useState<number>(0)
   const [needs, setNeeds] = useState<HospitalNeed[]>(['ICU', 'CARDIAC'])
   const [maxAlternatives, setMaxAlternatives] = useState<number>(3)
 
@@ -169,6 +199,7 @@ export default function HospitalRouting() {
   const [loading, setLoading] = useState<boolean>(false)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<HospitalRecommendationResult | null>(null)
+  const [selectedDestination, setSelectedDestination] = useState<RecommendedHospitalOption | null>(null)
   const [activeRoute, setActiveRoute] = useState<{
     label: string
     hospitalId: string
@@ -232,6 +263,21 @@ export default function HospitalRouting() {
   }
 
   useEffect(() => {
+    const checkHealth = async () => {
+      try {
+        const base = (import.meta.env.VITE_API_URL ?? 'http://localhost:4000').replace(/\/+$/, '')
+        const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(4000) })
+        setServiceStatus(res.ok ? 'online' : 'offline')
+      } catch {
+        setServiceStatus('offline')
+      }
+    }
+    void checkHealth()
+    const timer = window.setInterval(() => void checkHealth(), 30000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
     void api.listControlRoomCases().then((list) => {
       setCases(list)
       const target =
@@ -239,11 +285,12 @@ export default function HospitalRouting() {
         list.find((c) => c.status !== 'completed' && c.status !== 'cancelled') ||
         list[0]
       if (target) {
+        const pt = { lat: target.pickup.lat, lng: target.pickup.lng }
         setSelectedCaseId(target.id)
-        setPickup({ lat: target.pickup.lat, lng: target.pickup.lng })
+        updatePickupState(pt, target.pickup.address || target.id)
         const initNeeds = defaultNeedsForCase(target.type, target.severity)
         setNeeds(initNeeds)
-        void runRecommend(target.id, { lat: target.pickup.lat, lng: target.pickup.lng }, target.type, target.severity, initNeeds, 3)
+        void runRecommend(target.id, pt, target.type, target.severity, initNeeds, 3)
       } else {
         void runRecommend(undefined, BENGALURU_DEFAULT, 'cardiac', 'critical', ['ICU', 'CARDIAC'], 3)
       }
@@ -252,8 +299,78 @@ export default function HospitalRouting() {
     })
 
     void api.listHospitals().then(setHospitals).catch(() => undefined)
+
+    const refreshCases = () => {
+      void api.listControlRoomCases().then(setCases).catch(() => undefined)
+    }
+    const unsubCreated = onSocketEvent('case:created', (payload) => {
+      refreshCases()
+      if (!initialCaseId && payload?.emergency) {
+        const incoming = payload.emergency
+        const nextPickup = { lat: incoming.pickup.lat, lng: incoming.pickup.lng }
+        const nextNeeds = defaultNeedsForCase(incoming.type, incoming.severity)
+        setSelectedCaseId(incoming.id)
+        setPickup(nextPickup)
+        setNeeds(nextNeeds)
+        void runRecommend(incoming.id, nextPickup, incoming.type, incoming.severity, nextNeeds, maxAlternatives)
+        showToast(`New emergency ${incoming.id} received & loaded.`)
+      }
+    })
+    const unsubStatus = onSocketEvent('case:status', refreshCases)
+    const unsubAccepted = onSocketEvent('dispatch:accepted', refreshCases)
+    const unsubReassigned = onSocketEvent('dispatch:reassigned', refreshCases)
+    const unsubLocation = onSocketEvent('ambulance:location', (loc) => {
+      setCases((prev) =>
+        prev.map((c) =>
+          c.ambulance?.id === loc.ambulanceId
+            ? { ...c, ambulance: { ...c.ambulance, lat: loc.lat, lng: loc.lng, lastLocationAt: loc.timestamp } }
+            : c,
+        ),
+      )
+    })
+    const pollTimer = window.setInterval(refreshCases, 10000)
+
+    return () => {
+      unsubCreated()
+      unsubStatus()
+      unsubAccepted()
+      unsubReassigned()
+      unsubLocation()
+      window.clearInterval(pollTimer)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const updatePickupState = (pt: LatLng, label: string) => {
+    const rounded = {
+      lat: Math.round(pt.lat * 1e6) / 1e6,
+      lng: Math.round(pt.lng * 1e6) / 1e6,
+    }
+    setPickup(rounded)
+    setLatInput(rounded.lat.toFixed(6))
+    setLngInput(rounded.lng.toFixed(6))
+    setPickupLabel(label)
+    setCoordError(null)
+  }
+
+  const parseManualCoords = (): LatLng | null => {
+    const lat = Number(latInput)
+    const lng = Number(lngInput)
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || latInput.trim() === '' || lngInput.trim() === '') {
+      setCoordError('Latitude and longitude must be valid numbers.')
+      return null
+    }
+    if (lat < -90 || lat > 90) {
+      setCoordError('Latitude must be between -90 and 90.')
+      return null
+    }
+    if (lng < -180 || lng > 180) {
+      setCoordError('Longitude must be between -180 and 180.')
+      return null
+    }
+    setCoordError(null)
+    return { lat, lng }
+  }
 
   const selectedCase = useMemo(
     () => cases.find((c) => c.id === selectedCaseId) || null,
@@ -285,6 +402,7 @@ export default function HospitalRouting() {
       })
       setRoundTripMs(Math.round(performance.now() - t0))
       setResult(data)
+      setSelectedDestination(data.recommended)
       setActiveRoute({
         label: data.recommended.name,
         hospitalId: data.recommended.hospitalId,
@@ -309,30 +427,50 @@ export default function HospitalRouting() {
     if (!found) return
     const nextPickup = { lat: found.pickup.lat, lng: found.pickup.lng }
     const nextNeeds = defaultNeedsForCase(found.type, found.severity)
-    setPickup(nextPickup)
+    updatePickupState(nextPickup, found.pickup.address || found.id)
     setNeeds(nextNeeds)
     void runRecommend(found.id, nextPickup, found.type, found.severity, nextNeeds, maxAlternatives)
   }
 
-  const handleShowAlternativeRoute = async (alt: HospitalRecommendationResult['alternatives'][number]) => {
-    if (!alt.lat || !alt.lng) {
-      const dirMatch = hospitals.find((h) => h.id === alt.hospitalId || h.name === alt.name)
-      if (!dirMatch) return
-      alt = { ...alt, lat: dirMatch.lat, lng: dirMatch.lng }
+  const resolveAltCoords = (alt: HospitalRecommendationResult['alternatives'][number]) => {
+    if (alt.lat != null && alt.lng != null) return alt
+    const dirMatch = hospitals.find(
+      (h) => h.id === alt.hospitalId || h.name.toLowerCase() === alt.name.toLowerCase(),
+    )
+    return dirMatch ? { ...alt, lat: dirMatch.lat, lng: dirMatch.lng } : alt
+  }
+
+  const handleShowAlternativeRoute = async (
+    rawAlt: HospitalRecommendationResult['alternatives'][number],
+    alsoSelect = false,
+  ) => {
+    const alt = resolveAltCoords(rawAlt)
+    if (alsoSelect) {
+      setSelectedDestination(alt)
+      setPreAlertStatus(null)
+      showToast(`Selected ${alt.name} for pre-alert`)
     }
+    if (alt.lat == null || alt.lng == null) return
     try {
-      const route = await api.getAmbulanceRoute(pickup, { lat: alt.lat!, lng: alt.lng! })
+      const route = await api.getAmbulanceRoute(pickup, { lat: alt.lat, lng: alt.lng })
       setPlaying(false)
       cancelAnimationFrame(rafRef.current)
       setActiveRoute({
         label: alt.name,
         hospitalId: alt.hospitalId,
-        lat: alt.lat!,
-        lng: alt.lng!,
+        lat: alt.lat,
+        lng: alt.lng,
         distanceKm: route.distanceKm,
         etaMin: route.durationMin,
         polyline: route.geometry.map((p) => [p.lat, p.lng]),
       })
+      if (alsoSelect) {
+        setSelectedDestination({
+          ...alt,
+          distanceKm: route.distanceKm,
+          etaMin: route.durationMin,
+        })
+      }
       setProgress(1)
       setFitNonce((n) => n + 1)
     } catch {
@@ -342,6 +480,7 @@ export default function HospitalRouting() {
 
   const handleSendPreAlert = async () => {
     if (!selectedCase || !result) return
+    const target = selectedDestination || result.recommended
     setPreAlertStatus('Sending pre-alert...')
     try {
       await api.createHospitalPreAlert({
@@ -357,10 +496,10 @@ export default function HospitalRouting() {
         ambulanceLabel: selectedCase.ambulance?.label || 'Assigned ambulance',
         ambulanceVehicleNumber: selectedCase.ambulance?.vehicleNumber,
         ambulanceId: selectedCase.ambulance?.id,
-        hospitalName: result.recommended.name,
-        etaMinutes: Math.round(result.recommended.etaMin),
+        hospitalName: target.name,
+        etaMinutes: Math.round(target.etaMin),
       })
-      setPreAlertStatus(`Pre-alert sent to ${result.recommended.name}`)
+      setPreAlertStatus(`Pre-alert sent to ${target.name}`)
     } catch (err: any) {
       setPreAlertStatus(err?.message || 'Failed to send pre-alert')
     }
@@ -437,6 +576,42 @@ export default function HospitalRouting() {
   const totalKm = total > 0 ? total / 1000 : activeRoute?.distanceKm || 0
   const coveredKm = (totalKm * progress).toFixed(2)
 
+  const filteredHospitals = useMemo(() => {
+    const q = hospSearch.trim().toLowerCase()
+    const list = hospitals.filter((h) => {
+      if (!q) return true
+      return (
+        h.name.toLowerCase().includes(q) ||
+        (h.address || '').toLowerCase().includes(q) ||
+        (h.category || '').toLowerCase().includes(q)
+      )
+    })
+    return [...list].sort((a, b) => {
+      if (hospSort === 'beds') return (b.beds ?? -1) - (a.beds ?? -1)
+      if (hospSort === 'icu') return (b.icuBeds ?? -1) - (a.icuBeds ?? -1)
+      return a.name.localeCompare(b.name)
+    })
+  }, [hospitals, hospSearch, hospSort])
+
+  const nearestMapHospitals = useMemo(() => {
+    const origin: [number, number] = [pickup.lat, pickup.lng]
+    return hospitals
+      .filter((h) => Number.isFinite(h.lat) && Number.isFinite(h.lng) && h.id !== activeRoute?.hospitalId && h.name !== activeRoute?.label)
+      .map((h) => ({ h, distM: haversineMeters(origin, [h.lat, h.lng]) }))
+      .filter((x) => x.distM <= 15000)
+      .sort((a, b) => a.distM - b.distM)
+      .slice(0, 25)
+  }, [hospitals, pickup.lat, pickup.lng, activeRoute?.hospitalId, activeRoute?.label])
+
+  const totalBedsCount = useMemo(
+    () => hospitals.reduce((acc, h) => acc + (h.beds ?? 0), 0),
+    [hospitals],
+  )
+  const totalIcuCount = useMemo(
+    () => hospitals.reduce((acc, h) => acc + (h.icuBeds ?? 0), 0),
+    [hospitals],
+  )
+
   return (
     <ControlShell
       title="Hospital Routing & Recommendation"
@@ -461,8 +636,10 @@ export default function HospitalRouting() {
             </select>
           </div>
           <div className="hr-toolbar-actions">
-            <span className="hr-pill amber">DEMO DATA · NOT REAL HOSPITAL AVAILABILITY</span>
-            <span className="hr-pill purple">Engine: {result?.source || 'python_astar'}</span>
+            <span className={`hr-service-pill ${serviceStatus === 'offline' ? 'offline' : ''}`}>
+              <span className="hr-service-dot" />
+              Service: {serviceStatus}
+            </span>
             <button
               type="button"
               className={`hr-top-btn ${reduceMotion ? 'active' : ''}`}
@@ -474,16 +651,148 @@ export default function HospitalRouting() {
             <button type="button" className="hr-top-btn" onClick={() => setShowAbout(true)}>
               ⓘ About
             </button>
-            <button type="button" className="hr-top-btn" onClick={toggleTheme}>
-              {theme === 'light' ? '🌙 Dark mode' : '☀️ Light mode'}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={theme === 'dark'}
+              aria-label="Toggle Light or Dark mode"
+              className={`hr-theme-switch ${theme === 'dark' ? 'is-dark' : ''}`}
+              onClick={(e) => {
+                if ((e.currentTarget as HTMLButtonElement).dataset.swiped === '1') {
+                  ;(e.currentTarget as HTMLButtonElement).dataset.swiped = '0'
+                  return
+                }
+                toggleTheme()
+              }}
+              onPointerDown={(e) => {
+                ;(e.currentTarget as HTMLButtonElement).dataset.startX = String(e.clientX)
+                ;(e.currentTarget as HTMLButtonElement).dataset.swiped = '0'
+              }}
+              onPointerUp={(e) => {
+                const startX = Number((e.currentTarget as HTMLButtonElement).dataset.startX || e.clientX)
+                const dx = e.clientX - startX
+                if (Math.abs(dx) > 18) {
+                  ;(e.currentTarget as HTMLButtonElement).dataset.swiped = '1'
+                  const wantDark = dx > 0
+                  if ((wantDark && theme !== 'dark') || (!wantDark && theme !== 'light')) {
+                    toggleTheme()
+                  }
+                }
+              }}
+            >
+              <span className="hr-theme-thumb" aria-hidden="true" />
+              <span className={`hr-theme-option ${theme === 'light' ? 'active' : ''}`}>☀️ Light</span>
+              <span className={`hr-theme-option ${theme === 'dark' ? 'active' : ''}`}>🌙 Dark</span>
             </button>
           </div>
         </div>
 
+        <div className="hr-subtabs" role="tablist" aria-label="Hospital Routing Views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'recommend'}
+            className={`hr-subtab ${activeTab === 'recommend' ? 'active' : ''}`}
+            onClick={() => setActiveTab('recommend')}
+          >
+            ⇄ Recommend
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'hospitals'}
+            className={`hr-subtab ${activeTab === 'hospitals' ? 'active' : ''}`}
+            onClick={() => setActiveTab('hospitals')}
+          >
+            ☰ Hospitals ({hospitals.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'overview'}
+            className={`hr-subtab ${activeTab === 'overview' ? 'active' : ''}`}
+            onClick={() => setActiveTab('overview')}
+          >
+            ⊞ Overview
+          </button>
+        </div>
+
+        {activeTab === 'recommend' && (
         <div className="hr-grid">
-          {/* LEFT: Capabilities */}
+          {/* LEFT: Pickup & Clinical Needs */}
           <div className="hr-card">
-            <div className="hr-section-label">Required Capabilities (Optional)</div>
+            <h2 className="hr-intake-title">Pickup &amp; clinical needs</h2>
+            <div className="hr-section-label">Pickup Point</div>
+            <p className="hr-hint">
+              Choose a landmark, type coordinates, or click / drag the pin on the map.
+            </p>
+            <div className="hr-preset-row" role="group" aria-label="Quick pickup points">
+              {PICKUP_PRESETS.map((preset) => {
+                const isActive = pickupLabel === preset.name
+                return (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    className={`hr-preset-pill ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      const pt = { lat: preset.lat, lng: preset.lng }
+                      updatePickupState(pt, preset.name)
+                      void runRecommend(selectedCase?.id, pt, selectedCase?.type, selectedCase?.severity, needs, maxAlternatives)
+                    }}
+                  >
+                    {preset.name}
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="hr-coord-row">
+              <label className="hr-coord-field">
+                Latitude
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  className="hr-coord-input"
+                  value={latInput}
+                  onChange={(e) => {
+                    setLatInput(e.target.value)
+                    setPickupLabel('Custom coordinates')
+                  }}
+                  placeholder="12.9716"
+                />
+              </label>
+              <label className="hr-coord-field">
+                Longitude
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  className="hr-coord-input"
+                  value={lngInput}
+                  onChange={(e) => {
+                    setLngInput(e.target.value)
+                    setPickupLabel('Custom coordinates')
+                  }}
+                  placeholder="77.6412"
+                />
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className="hr-btn-ghost"
+              onClick={() => setUseCenterNonce((n) => n + 1)}
+            >
+              ⌖ Use map centre
+            </button>
+
+            <p className="hr-origin-summary">
+              Pickup: <strong>{pickupLabel}</strong> ({pickup.lat.toFixed(5)}, {pickup.lng.toFixed(5)})
+            </p>
+            {coordError && (
+              <div style={{ fontSize: '0.76rem', color: '#ef4444', fontWeight: 600 }}>{coordError}</div>
+            )}
+
+            <div className="hr-section-label" style={{ marginTop: '4px' }}>Required Capabilities (Optional)</div>
             <div className="hr-cap-list">
               {CAPABILITY_OPTIONS.map((cap) => {
                 const active = needs.includes(cap.id)
@@ -521,16 +830,19 @@ export default function HospitalRouting() {
               type="button"
               className="hr-btn-purple"
               disabled={loading}
-              onClick={() =>
+              onClick={() => {
+                const valid = parseManualCoords()
+                if (!valid) return
+                setPickup(valid)
                 void runRecommend(
                   selectedCase?.id,
-                  pickup,
+                  valid,
                   selectedCase?.type,
                   selectedCase?.severity,
                   needs,
                   maxAlternatives,
                 )
-              }
+              }}
             >
               {loading ? 'Calculating shortest path...' : '⇄ Find hospital & route'}
             </button>
@@ -542,7 +854,7 @@ export default function HospitalRouting() {
                 const resetNeeds = defaultNeedsForCase(selectedCase?.type, selectedCase?.severity)
                 setNeeds(resetNeeds)
                 const basePickup = selectedCase ? { lat: selectedCase.pickup.lat, lng: selectedCase.pickup.lng } : BENGALURU_DEFAULT
-                setPickup(basePickup)
+                updatePickupState(basePickup, selectedCase?.pickup.address || selectedCase?.id || 'Bengaluru')
                 void runRecommend(selectedCase?.id, basePickup, selectedCase?.type, selectedCase?.severity, resetNeeds, maxAlternatives)
               }}
             >
@@ -594,37 +906,52 @@ export default function HospitalRouting() {
                   center={pickup}
                   fitNonce={fitNonce}
                   recentreNonce={recentreNonce}
+                  useCenterNonce={useCenterNonce}
                   isFullscreen={isFullscreen}
                   reduceMotion={reduceMotion}
                   onPickPoint={(pt) => {
-                    setPickup(pt)
+                    updatePickupState(pt, 'Pin on map')
+                    void runRecommend(selectedCase?.id, pt, selectedCase?.type, selectedCase?.severity, needs, maxAlternatives)
+                  }}
+                  onUseMapCenter={(pt) => {
+                    updatePickupState(pt, 'Map centre')
                     void runRecommend(selectedCase?.id, pt, selectedCase?.type, selectedCase?.severity, needs, maxAlternatives)
                   }}
                 />
 
-                {/* Pickup Pin */}
-                <Marker position={[pickup.lat, pickup.lng]} icon={pickupPinIcon} zIndexOffset={800}>
+                {/* Draggable Pickup Pin */}
+                <Marker
+                  position={[pickup.lat, pickup.lng]}
+                  icon={pickupPinIcon}
+                  draggable
+                  zIndexOffset={800}
+                  eventHandlers={{
+                    dragend: (e) => {
+                      const pos = (e.target as L.Marker).getLatLng()
+                      const pt = { lat: pos.lat, lng: pos.lng }
+                      updatePickupState(pt, 'Dragged pin')
+                      void runRecommend(selectedCase?.id, pt, selectedCase?.type, selectedCase?.severity, needs, maxAlternatives)
+                    },
+                  }}
+                >
                   <Popup>
-                    <strong>Pickup Location</strong>
+                    <strong>Pickup: {pickupLabel}</strong>
                     <br />
                     {pickup.lat.toFixed(5)}, {pickup.lng.toFixed(5)}
                   </Popup>
                 </Marker>
 
-                {/* Background Directory Hospitals */}
+                {/* Nearest Hospitals Around Pickup */}
                 {showHospitals &&
-                  hospitals
-                    .filter((h) => h.id !== activeRoute?.hospitalId && h.name !== activeRoute?.label)
-                    .slice(0, 60)
-                    .map((h) => (
-                      <Marker key={h.id} position={[h.lat, h.lng]} icon={hospitalBgIcon} zIndexOffset={200}>
-                        <Popup>
-                          <strong>{h.name}</strong>
-                          <br />
-                          Status: {h.capacityStatus}
-                        </Popup>
-                      </Marker>
-                    ))}
+                  nearestMapHospitals.map(({ h, distM }) => (
+                    <Marker key={h.id} position={[h.lat, h.lng]} icon={hospitalBgIcon} zIndexOffset={420}>
+                      <Popup>
+                        <strong>{h.name}</strong>
+                        <br />
+                        {(distM / 1000).toFixed(2)} km from pickup · Status: {h.capacityStatus}
+                      </Popup>
+                    </Marker>
+                  ))}
 
                 {/* Highlighted Destination Hospital Pin (Clearly Visible!) */}
                 {activeRoute && (
@@ -761,25 +1088,30 @@ export default function HospitalRouting() {
               </div>
             )}
 
-            {result && (
+            {result && (() => {
+              const activeDest = selectedDestination || result.recommended
+              const isCustomSelection = activeDest.hospitalId !== result.recommended.hospitalId
+              return (
               <>
                 <div className="hr-rec-box">
-                  <div className="hr-rec-tag">RECOMMENDED</div>
-                  <div className="hr-rec-title">{result.recommended.name}</div>
+                  <div className="hr-rec-tag">
+                    {isCustomSelection ? 'SELECTED ALTERNATIVE HOSPITAL' : 'RECOMMENDED'}
+                  </div>
+                  <div className="hr-rec-title">{activeDest.name}</div>
                   <div className="hr-metrics">
                     <div>
-                      <div className="hr-metric-val">{result.recommended.etaMin} min</div>
+                      <div className="hr-metric-val">{activeDest.etaMin} min</div>
                       <div className="hr-metric-sub">Estimated ETA</div>
                     </div>
                     <div>
-                      <div className="hr-metric-val">{result.recommended.distanceKm} km</div>
+                      <div className="hr-metric-val">{activeDest.distanceKm} km</div>
                       <div className="hr-metric-sub">Road distance</div>
                     </div>
                   </div>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--hr-subtle)' }}>{result.recommended.reason}</div>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--hr-subtle)' }}>{activeDest.reason}</div>
                   <div className="hr-badges">
                     <span className="hr-pill">DEMO DATA</span>
-                    {result.recommended.bedDataStale && <span className="hr-pill amber">BED DATA MAY BE STALE</span>}
+                    {activeDest.bedDataStale && <span className="hr-pill amber">BED DATA MAY BE STALE</span>}
                   </div>
 
                   {selectedCase && (
@@ -789,7 +1121,30 @@ export default function HospitalRouting() {
                       style={{ marginTop: '6px' }}
                       onClick={() => void handleSendPreAlert()}
                     >
-                      Send Hospital Pre-Alert for {selectedCase.id}
+                      Send Pre-Alert to {activeDest.name} ({selectedCase.id})
+                    </button>
+                  )}
+                  {isCustomSelection && (
+                    <button
+                      type="button"
+                      className="hr-btn-ghost"
+                      onClick={() => {
+                        setSelectedDestination(result.recommended)
+                        setPreAlertStatus(null)
+                        setActiveRoute({
+                          label: result.recommended.name,
+                          hospitalId: result.recommended.hospitalId,
+                          lat: result.recommended.lat,
+                          lng: result.recommended.lng,
+                          distanceKm: result.route.distanceKm,
+                          etaMin: result.route.etaMin,
+                          polyline: result.route.polyline,
+                        })
+                        setProgress(1)
+                        setFitNonce((n) => n + 1)
+                      }}
+                    >
+                      Revert to top recommended ({result.recommended.name})
                     </button>
                   )}
                   {preAlertStatus && (
@@ -797,54 +1152,199 @@ export default function HospitalRouting() {
                   )}
                 </div>
 
-                {activeRoute && activeRoute.label !== result.recommended.name && (
+                {activeRoute && activeRoute.label !== activeDest.name && (
                   <button
                     type="button"
                     className="hr-btn-ghost"
                     onClick={() => {
                       setActiveRoute({
-                        label: result.recommended.name,
-                        hospitalId: result.recommended.hospitalId,
-                        lat: result.recommended.lat,
-                        lng: result.recommended.lng,
-                        distanceKm: result.route.distanceKm,
-                        etaMin: result.route.etaMin,
+                        label: activeDest.name,
+                        hospitalId: activeDest.hospitalId,
+                        lat: activeDest.lat ?? result.recommended.lat,
+                        lng: activeDest.lng ?? result.recommended.lng,
+                        distanceKm: activeDest.distanceKm,
+                        etaMin: activeDest.etaMin,
                         polyline: result.route.polyline,
                       })
                       setProgress(1)
                       setFitNonce((n) => n + 1)
                     }}
                   >
-                    Show recommended route again
+                    Show selected route again
                   </button>
                 )}
 
                 <div className="hr-section-label">Alternatives ({result.alternatives.length})</div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto' }}>
-                  {result.alternatives.map((alt) => (
-                    <div key={alt.hospitalId} className="hr-alt-card">
-                      <div className="hr-alt-head">
-                        <span className="hr-alt-name">{alt.name}</span>
-                        <span className="hr-alt-meta">
-                          {alt.etaMin} min · {alt.distanceKm} km
-                        </span>
-                      </div>
-                      <div style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>{alt.reason}</div>
-                      <button
-                        type="button"
-                        className="hr-tool-btn"
-                        style={{ alignSelf: 'flex-start' }}
-                        onClick={() => void handleShowAlternativeRoute(alt)}
+                  {result.alternatives.map((alt) => {
+                    const isSelected = activeDest.hospitalId === alt.hospitalId
+                    return (
+                      <div
+                        key={alt.hospitalId}
+                        className="hr-alt-card"
+                        style={
+                          isSelected
+                            ? { borderColor: '#8b5cf6', background: 'var(--hr-accent-soft)' }
+                            : undefined
+                        }
                       >
-                        Show route
-                      </button>
-                    </div>
-                  ))}
+                        <div className="hr-alt-head">
+                          <span className="hr-alt-name">{alt.name}</span>
+                          <span className="hr-alt-meta">
+                            {alt.etaMin} min · {alt.distanceKm} km
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>{alt.reason}</div>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '2px' }}>
+                          <button
+                            type="button"
+                            className="hr-tool-btn"
+                            onClick={() => void handleShowAlternativeRoute(alt, false)}
+                          >
+                            Show route
+                          </button>
+                          <button
+                            type="button"
+                            className={`hr-tool-btn ${isSelected ? 'active' : ''}`}
+                            onClick={() => void handleShowAlternativeRoute(alt, true)}
+                          >
+                            {isSelected ? '✓ Selected' : 'Select Hospital'}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
               </>
-            )}
+              )
+            })()}
           </div>
         </div>
+        )}
+
+        {activeTab === 'hospitals' && (
+          <div className="hr-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <div>
+                <strong style={{ fontSize: '1.1rem' }}>Hospitals</strong>
+                <div style={{ fontSize: '0.8rem', color: 'var(--hr-muted)' }}>
+                  Hospitals supplied by the backend directory ({filteredHospitals.length} shown).
+                </div>
+              </div>
+              <span className="hr-pill amber">DEMO DATA — beds &amp; ICU counts are demo values</span>
+            </div>
+
+            <div className="hr-hosp-toolbar">
+              <input
+                type="search"
+                className="hr-search-input"
+                placeholder="Search by hospital name, address, or category..."
+                value={hospSearch}
+                onChange={(e) => setHospSearch(e.target.value)}
+              />
+              <select
+                className="hr-alt-select"
+                value={hospSort}
+                onChange={(e) => setHospSort(e.target.value as 'name' | 'beds' | 'icu')}
+              >
+                <option value="name">Sort: Name (A–Z)</option>
+                <option value="beds">Sort: Most beds</option>
+                <option value="icu">Sort: Most ICU beds</option>
+              </select>
+              <button
+                type="button"
+                className="hr-tool-btn"
+                onClick={() => {
+                  setHospSearch('')
+                  setHospSort('name')
+                }}
+              >
+                Reset filters
+              </button>
+            </div>
+
+            <div className="hr-hosp-grid">
+              {filteredHospitals.slice(0, 60).map((h) => (
+                <div key={h.id} className="hr-hosp-card">
+                  <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>{h.name}</div>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>
+                    {h.address || `${h.lat.toFixed(4)}, ${h.lng.toFixed(4)}`}
+                  </div>
+                  <div className="hr-badges" style={{ marginTop: '4px' }}>
+                    <span className="hr-pill">Status: {h.capacityStatus}</span>
+                    {typeof h.beds === 'number' && <span className="hr-pill">Beds: {h.beds}</span>}
+                    {typeof h.icuBeds === 'number' && <span className="hr-pill purple">ICU: {h.icuBeds}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="hr-tool-btn"
+                    style={{ alignSelf: 'flex-start', marginTop: '4px' }}
+                    onClick={() => {
+                      setActiveTab('recommend')
+                      void handleShowAlternativeRoute({
+                        hospitalId: h.id,
+                        name: h.name,
+                        lat: h.lat,
+                        lng: h.lng,
+                        distanceKm: 0,
+                        etaMin: 0,
+                        reason: 'Selected from Hospitals explorer',
+                        bedDataStale: false,
+                      })
+                    }}
+                  >
+                    Route from pickup →
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'overview' && (
+          <div className="hr-card">
+            <div>
+              <strong style={{ fontSize: '1.1rem' }}>Overview</strong>
+              <div style={{ fontSize: '0.82rem', color: 'var(--hr-muted)' }}>
+                Summary of the routing engine, hospital dataset, and latest recommendation request.
+              </div>
+            </div>
+            <div className="hr-overview-grid">
+              <div className="hr-stat-box">
+                <span className="hr-section-label">Active Routing Engine</span>
+                <strong style={{ fontSize: '1.2rem' }}>{result?.source || 'python_astar'}</strong>
+                <span style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>
+                  Assumed speed: {result?.assumptions?.average_speed_kmh ?? 35} km/h · Live traffic: No
+                </span>
+              </div>
+              <div className="hr-stat-box">
+                <span className="hr-section-label">Directory Hospitals</span>
+                <strong style={{ fontSize: '1.2rem' }}>{hospitals.length}</strong>
+                <span style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>
+                  Total reported beds: {totalBedsCount} · ICU beds: {totalIcuCount}
+                </span>
+              </div>
+              <div className="hr-stat-box">
+                <span className="hr-section-label">Latest Recommendation</span>
+                <strong style={{ fontSize: '1.05rem' }}>{result?.recommended.name || 'Not run yet'}</strong>
+                <span style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>
+                  {result ? `${result.recommended.etaMin} min ETA · ${result.recommended.distanceKm} km` : 'Run Recommend to see metrics'}
+                </span>
+              </div>
+              <div className="hr-stat-box">
+                <span className="hr-section-label">Last Request Latency</span>
+                <strong style={{ fontSize: '1.2rem' }}>{roundTripMs !== null ? `${roundTripMs} ms` : '—'}</strong>
+                <span style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>
+                  Endpoint: POST /routing/recommend-hospital
+                </span>
+              </div>
+            </div>
+            <div className="hr-stale-banner">
+              <strong>Prototype Scope &amp; Assumptions:</strong> Routes use OpenStreetMap road geometry (Python A* inside the
+              Bengaluru graph box, OSRM road fallback outside it). ETAs are estimated from road distance without live traffic.
+            </div>
+          </div>
+        )}
 
         <div className="hr-footer-bar">
           <span>

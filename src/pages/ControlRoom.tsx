@@ -57,6 +57,26 @@ export function ControlShell({
   const [connectionState, setConnectionState] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected')
   const [clock, setClock] = useState(new Date())
   const [unreadAlerts, setUnreadAlerts] = useState(emergencyStore.getUnacknowledgedIds().length)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('aidflow_sidebar_collapsed') === '1'
+    } catch {
+      return false
+    }
+  })
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('aidflow_sidebar_collapsed', next ? '1' : '0')
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }
+
   useEffect(() => {
     const unsubscribe = subscribeConnectionState(setConnectionState)
     const unsubscribeStore = emergencyStore.subscribe(() => setUnreadAlerts(emergencyStore.getUnacknowledgedIds().length))
@@ -64,32 +84,44 @@ export function ControlShell({
     return () => { unsubscribe(); unsubscribeStore(); window.clearInterval(timer) }
   }, [])
   return (
-    <div className="cr-app">
+    <div className={`cr-app ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
       <aside className="cr-sidebar">
-        <Link to="/" className="cr-logo">
-          <Logo className="cr-logo-mark" />
-          <span>
-            AidFlow<small>EMERGENCY NETWORK</small>
-          </span>
-        </Link>
+        <div className="cr-sidebar-head">
+          <Link to="/" className="cr-logo" title="AidFlow Emergency Network">
+            <Logo className="cr-logo-mark" />
+            <span className="cr-logo-text">
+              AidFlow<small>EMERGENCY NETWORK</small>
+            </span>
+          </Link>
+          <button
+            type="button"
+            className="cr-sidebar-toggle"
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar'}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {sidebarCollapsed ? '▶' : '◀'}
+          </button>
+        </div>
         {showNav && <div className="cr-side-label">OPERATIONS WORKSPACE</div>}
         {showNav && <nav aria-label="Operations Navigation">
           {navLinks.map(([to, icon, label]) => (
             <NavLink
               key={to}
               to={to}
+              title={label}
               className={({ isActive }) =>
                 'cr-nav ' + (isActive ? 'active' : '') + (to === '/control-room' ? ' cr-nav-highlight' : '')
               }
             >
               <span className="cr-nav-icon">{icon}</span>
-              {label}
+              <span className="cr-nav-label">{label}</span>
               {to === '/alerts' && unreadAlerts > 0 && <span className="cr-unread-badge" aria-label={`${unreadAlerts} unread alerts`}>{unreadAlerts}</span>}
             </NavLink>
           ))}
         </nav>}
         <div className="cr-side-bottom">
-          <span className="cr-live-dot" /> Live Control Room Feed
+          <span className="cr-live-dot" /> <span className="cr-side-bottom-text">Live Control Room Feed</span>
           <small>College Demonstration Project · Simulated Dispatch & GPS</small>
         </div>
       </aside>
