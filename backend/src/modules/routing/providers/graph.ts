@@ -41,7 +41,7 @@ export class GraphProvider implements RoutingProvider {
     const totalDistanceKm =
       Math.round((distToStart + (pathRes.distanceKm === Infinity ? 0 : pathRes.distanceKm) + distFromEnd) * 100) / 100
 
-    const speedKmh = env.ROUTING_SPEED_KMH || 30
+    const speedKmh = env.ROUTING_SPEED_KMH || 35
     const durationMin = Math.max(1, Math.round((totalDistanceKm / speedKmh) * 60))
 
     // Construct polyline geometry

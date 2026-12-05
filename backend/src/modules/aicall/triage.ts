@@ -21,17 +21,27 @@ export function ruleTriage(input: TriageInput): TriageResult {
   for (const key of Object.keys(probabilities) as TriageLabel[]) if (key !== label) probabilities[key] = rest
   return { label, confidence: .75, probabilities, source: 'rule-fallback' }
 }
+// If the optional ML triage service is not running, every call used to wait out the full timeout
+// (a refused localhost connection can itself take ~1-2 s on Windows). Remember the failure and use the
+// instant rule-based triage for a while instead of paying that delay on every emergency.
+let mlTriageDownUntil = 0
+const ML_TRIAGE_TIMEOUT_MS = 400
+const ML_TRIAGE_RETRY_AFTER_MS = 60_000
+
 export async function triage(input: TriageInput): Promise<TriageResult> {
+  if (Date.now() < mlTriageDownUntil) return ruleTriage(input)
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 1500)
+  const timeout = setTimeout(() => controller.abort(), ML_TRIAGE_TIMEOUT_MS)
   try {
     const response = await fetch(`${process.env.TRIAGE_SERVICE_URL ?? 'http://127.0.0.1:8100'}/triage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input), signal: controller.signal,
     })
     if (!response.ok) throw new Error(`Triage service returned ${response.status}`)
     const data = await response.json() as Omit<TriageResult, 'source'>
+    mlTriageDownUntil = 0
     return { ...data, source: 'ml-service' }
   } catch {
+    mlTriageDownUntil = Date.now() + ML_TRIAGE_RETRY_AFTER_MS
     return ruleTriage(input)
   } finally { clearTimeout(timeout) }
 }

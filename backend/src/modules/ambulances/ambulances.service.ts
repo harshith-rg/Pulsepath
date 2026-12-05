@@ -75,21 +75,6 @@ export async function updateAvailability(
   })
 }
 
-let hasTelemetrySourceCol: boolean | null = null
-
-export async function checkTelemetrySourceCol(): Promise<boolean> {
-  if (hasTelemetrySourceCol !== null) return hasTelemetrySourceCol
-  try {
-    const res = await pool.query(
-      "SELECT 1 FROM information_schema.columns WHERE table_name = 'ambulances' AND column_name = 'telemetry_source' LIMIT 1"
-    )
-    hasTelemetrySourceCol = res.rows.length > 0
-  } catch {
-    hasTelemetrySourceCol = false
-  }
-  return hasTelemetrySourceCol
-}
-
 export async function updateLocation(input: LocationUpdateInput): Promise<LocationUpdateResult> {
   const { ambulanceId, lat, lng } = input
 
@@ -104,37 +89,18 @@ export async function updateLocation(input: LocationUpdateInput): Promise<Locati
   }
 
   let activeCaseCode: string | null = null
-  const hasTelemetryCol = await checkTelemetrySourceCol()
 
   const result = await withTransaction(async (client) => {
-    let current: any
-    if (hasTelemetryCol) {
-      const ambRes = await client.query(
-        'SELECT id, last_location_at, last_location_seq, telemetry_source FROM ambulances WHERE id = $1 FOR UPDATE',
-        [ambulanceId]
-      )
-      if (ambRes.rows.length === 0) {
-        throw notFound('Ambulance')
-      }
-      current = ambRes.rows[0]
-    } else {
-      const ambRes = await client.query(
-        'SELECT id, last_location_at, last_location_seq FROM ambulances WHERE id = $1 FOR UPDATE',
-        [ambulanceId]
-      )
-      if (ambRes.rows.length === 0) {
-        throw notFound('Ambulance')
-      }
-      current = { ...ambRes.rows[0], telemetry_source: 'unverified' }
+    const ambRes = await client.query(
+      'SELECT id, last_location_at, last_location_seq FROM ambulances WHERE id = $1 FOR UPDATE',
+      [ambulanceId]
+    )
+
+    if (ambRes.rows.length === 0) {
+      throw notFound('Ambulance')
     }
 
-    // Telemetry source protection: do not allow simulation to overwrite fresh driver portal GPS
-    if (input.simulated && current.telemetry_source === 'driver_portal_gps' && current.last_location_at) {
-      const ageSec = (Date.now() - new Date(current.last_location_at).getTime()) / 1000
-      if (ageSec < (env.LOCATION_STALE_SECONDS || 120)) {
-        return { applied: false, reason: 'driver_portal_gps_active', ambulanceId }
-      }
-    }
+    const current = ambRes.rows[0]
 
     // Stale location checks: monotonic timestamps and sequences
     if (current.last_location_at) {
@@ -151,25 +117,14 @@ export async function updateLocation(input: LocationUpdateInput): Promise<Locati
     }
 
     const nextSeq = input.seq ?? (Number(current.last_location_seq || 0) + 1)
-    const source = input.simulated ? 'simulator' : 'unverified'
 
-    if (hasTelemetryCol) {
-      await client.query(
-        `UPDATE ambulances
-         SET lat = $1, lng = $2, last_location_at = $3, last_location_seq = $4,
-             heading = $5, speed_kmh = $6, telemetry_source = $7, updated_at = now()
-         WHERE id = $8`,
-        [lat, lng, updateTime, nextSeq, input.heading ?? null, input.speed ?? null, source, ambulanceId]
-      )
-    } else {
-      await client.query(
-        `UPDATE ambulances
-         SET lat = $1, lng = $2, last_location_at = $3, last_location_seq = $4,
-             heading = $5, speed_kmh = $6, updated_at = now()
-         WHERE id = $7`,
-        [lat, lng, updateTime, nextSeq, input.heading ?? null, input.speed ?? null, ambulanceId]
-      )
-    }
+    await client.query(
+      `UPDATE ambulances
+       SET lat = $1, lng = $2, last_location_at = $3, last_location_seq = $4,
+           heading = $5, speed_kmh = $6, updated_at = now()
+       WHERE id = $7`,
+      [lat, lng, updateTime, nextSeq, input.heading ?? null, input.speed ?? null, ambulanceId]
+    )
 
     // Lookup active case to notify tracking subscribers
     const activeCaseRes = await client.query(

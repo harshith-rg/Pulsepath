@@ -3,8 +3,6 @@ import Logo from './Logo'
 
 const baseOperations = [
   { to: '/emergency', label: 'Report Emergency' },
-  { to: '/control-room', label: 'Control Room' },
-  { to: '/driver', label: 'Driver Portal' },
 ]
 
 export default function Header() {

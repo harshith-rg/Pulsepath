@@ -1,4 +1,3 @@
-
 import type { PoolClient } from 'pg'
 import { pool } from '../../db/pool'
 import { env } from '../../config/env'
@@ -17,7 +16,7 @@ export const ROUTING_CONCURRENCY_LIMIT = 5
 export async function mapWithBoundedConcurrency<T, R>(
   items: T[],
   limit: number,
-  fn: (item: T, index: number) => Promise<R>,
+  fn: (item: T, index: number) => Promise<R>
 ): Promise<R[]> {
   if (items.length === 0) return []
   const maxConcurrency = Math.max(1, Math.min(limit, items.length))
@@ -59,7 +58,6 @@ export interface RecommendationInput {
   severity: Severity
   candidates?: HospitalCandidate[]
   client?: PoolClient
-  staleThresholdMs?: number
 }
 
 export interface ScoredHospital {
@@ -97,34 +95,27 @@ const SPECIALTY_REQUIREMENTS: Record<EmergencyTypeId, string[]> = {
 }
 
 /**
- * Recommends the optimal hospital based on specialty match,
- * capacity, ICU availability, travel time, and penalty scoring.
+ * Recommends the optimal hospital for an emergency case based on specialty match,
+ * capacity, ICU availability, real/estimated travel time, and penalty scoring.
  */
-export async function recommendHospital(
-  input: RecommendationInput,
-): Promise<RecommendationOutput> {
+export async function recommendHospital(input: RecommendationInput): Promise<RecommendationOutput> {
   const { pickup, emergencyType, severity } = input
 
   if (
     typeof pickup?.lat !== 'number' ||
     typeof pickup?.lng !== 'number' ||
-    !Number.isFinite(pickup.lat) ||
-    !Number.isFinite(pickup.lng) ||
     pickup.lat < -90 ||
     pickup.lat > 90 ||
     pickup.lng < -180 ||
     pickup.lng > 180
   ) {
-    throw badRequest(
-      'Valid pickup coordinates are required for hospital recommendation.',
-    )
+    throw badRequest('Valid pickup coordinates are required for hospital recommendation.')
   }
 
+  // Fetch candidates from DB if not provided
   let candidates = input.candidates
-
   if (!candidates) {
     const db = input.client || pool
-
     const res = await db.query(
       `SELECT id, name, address, phone, category, lat, lng,
               is_operational, capacity_status, beds, icu_beds,
@@ -134,9 +125,8 @@ export async function recommendHospital(
          AND lng BETWEEN $2 - 0.90 AND $2 + 0.90
        ORDER BY ((lat - $1) * (lat - $1) + (lng - $2) * (lng - $2))
        LIMIT 60`,
-      [pickup.lat, pickup.lng],
+      [pickup.lat, pickup.lng]
     )
-
     candidates = res.rows.map((r) => ({
       ...r,
       lat: Number(r.lat),
@@ -147,78 +137,33 @@ export async function recommendHospital(
     }))
   }
 
-  const requiredSpecs =
-    SPECIALTY_REQUIREMENTS[emergencyType] || ['general']
-
+  const requiredSpecs = SPECIALTY_REQUIREMENTS[emergencyType] || ['general']
   const staleMinutes =
     env.HOSPITAL_STALE_MINUTES ??
     (env.HOSPITAL_STALE_HOURS ? env.HOSPITAL_STALE_HOURS * 60 : 60)
-  const STALE_DATA_THRESHOLD_MS =
-    input.staleThresholdMs ?? staleMinutes * 60 * 1000
-  const staleCutoff = Date.now() - STALE_DATA_THRESHOLD_MS
+  const staleCutoff = Date.now() - staleMinutes * 60 * 1000
 
-  const filteredOut: {
-    hospitalId: string
-    name: string
-    why: string
-  }[] = []
-
-  const eligible: {
-    candidate: HospitalCandidate
-    hasPrimarySpecialty: boolean
-    isStale: boolean
-  }[] = []
+  const filteredOut: { hospitalId: string; name: string; why: string }[] = []
+  const eligible: { candidate: HospitalCandidate; hasPrimarySpecialty: boolean; isStale: boolean }[] = []
 
   for (const c of candidates) {
     if (!c.is_operational) {
-      filteredOut.push({
-        hospitalId: c.id,
-        name: c.name,
-        why: 'Hospital is currently not operational',
-      })
+      filteredOut.push({ hospitalId: c.id, name: c.name, why: 'Hospital is currently not operational' })
       continue
     }
 
-    const lastUpdatedMs = c.last_updated
-      ? new Date(c.last_updated).getTime()
-      : 0
-
-    const isStale =
-      lastUpdatedMs === 0 ||
-      !Number.isFinite(lastUpdatedMs) ||
-      lastUpdatedMs < staleCutoff
-
-    if (c.capacity_status === 'full' && !isStale) {
-      filteredOut.push({
-        hospitalId: c.id,
-        name: c.name,
-        why: 'Hospital capacity is full',
-      })
+    if (c.capacity_status === 'full') {
+      filteredOut.push({ hospitalId: c.id, name: c.name, why: 'Hospital capacity is full' })
       continue
     }
 
-    if (
-      typeof c.lat !== 'number' ||
-      typeof c.lng !== 'number' ||
-      !Number.isFinite(c.lat) ||
-      !Number.isFinite(c.lng)
-    ) {
-      filteredOut.push({
-        hospitalId: c.id,
-        name: c.name,
-        why: 'Invalid hospital coordinates',
-      })
+    if (typeof c.lat !== 'number' || typeof c.lng !== 'number' || isNaN(c.lat) || isNaN(c.lng)) {
+      filteredOut.push({ hospitalId: c.id, name: c.name, why: 'Invalid hospital coordinates' })
       continue
     }
 
-    const hospSpecs = (c.specialties || []).map((s) =>
-      s.toLowerCase(),
-    )
-
-    const hasPrimary = requiredSpecs.some((s) =>
-      hospSpecs.includes(s.toLowerCase()),
-    )
-
+    const hospSpecs = (c.specialties || []).map((s) => s.toLowerCase())
+    const hasPrimary = requiredSpecs.some((s) => hospSpecs.includes(s.toLowerCase()))
     const hasGeneralFallback = hospSpecs.includes('general')
 
     if (!hasPrimary && !hasGeneralFallback) {
@@ -230,19 +175,17 @@ export async function recommendHospital(
       continue
     }
 
-    eligible.push({
-      candidate: c,
-      hasPrimarySpecialty: hasPrimary,
-      isStale,
-    })
+    const lastUpdatedMs = c.last_updated ? new Date(c.last_updated).getTime() : 0
+    const isStale = lastUpdatedMs > 0 && lastUpdatedMs < staleCutoff
+
+    eligible.push({ candidate: c, hasPrimarySpecialty: hasPrimary, isStale })
   }
 
   if (eligible.length === 0) {
     return {
       recommended: null,
       alternatives: [],
-      reason:
-        'No suitable hospital found matching specialty or capacity requirements in the operational area.',
+      reason: 'No suitable hospital found matching specialty or capacity requirements in the operational area.',
       distanceKm: 0,
       etaMinutes: 0,
       etaSource: 'none',
@@ -252,125 +195,71 @@ export async function recommendHospital(
   }
 
   const routingProvider = getRoutingProvider()
-
   const scoredList: ScoredHospital[] = await mapWithBoundedConcurrency(
     eligible,
     ROUTING_CONCURRENCY_LIMIT,
     async (item) => {
       const { candidate, hasPrimarySpecialty, isStale } = item
-
       let route: RouteResult
       try {
-        route = await routingProvider.route(pickup, {
-          lat: candidate.lat,
-          lng: candidate.lng,
-        })
+        route = await routingProvider.route(pickup, { lat: candidate.lat, lng: candidate.lng })
       } catch (err) {
-        logger.warn(
-          { err, hospitalId: candidate.id },
-          'Routing provider threw error; falling back to haversine',
-        )
-        const fallbackProvider = new HaversineProvider(true)
-        route = await fallbackProvider.route(pickup, {
-          lat: candidate.lat,
-          lng: candidate.lng,
-        })
+        logger.warn({ err, hospitalId: candidate.id }, 'Routing provider threw error; falling back to haversine')
+        const fallbackProvider = new HaversineProvider()
+        route = await fallbackProvider.route(pickup, { lat: candidate.lat, lng: candidate.lng })
         route.source = 'haversine_fallback'
       }
 
-      const factors: string[] = []
       let penalty = 0
+      const factors: string[] = []
+
+      if (candidate.capacity_status === 'limited') {
+        penalty += 5
+        factors.push('limited bed capacity (+5)')
+      } else if (candidate.capacity_status === 'unknown') {
+        penalty += 8
+        factors.push('unconfirmed bed capacity (+8)')
+      } else {
+        factors.push('bed capacity available')
+      }
 
       if (isStale) {
         penalty += 5
         factors.push('stale capacity telemetry (+5)')
-      } else if (typeof candidate.beds === 'number') {
-        factors.push(`${candidate.beds} available beds`)
-      } else {
-        factors.push('Bed availability unconfirmed')
       }
 
-      if (
-        typeof candidate.icu_beds === 'number' &&
-        candidate.icu_beds > 0 &&
-        !isStale
-      ) {
+      if (severity === 'critical' && (!candidate.icu_beds || candidate.icu_beds === 0)) {
+        penalty += 10
+        factors.push('critical case with 0 ICU beds (+10)')
+      } else if (candidate.icu_beds && candidate.icu_beds > 0) {
         factors.push(`${candidate.icu_beds} ICU beds`)
       }
 
       if (!hasPrimarySpecialty) {
         penalty += 6
-        factors.push(
-          `general facility fallback for ${emergencyType} (+6)`,
-        )
+        factors.push(`general facility fallback for ${emergencyType} (+6)`)
       } else {
-        factors.push(`Specialized in ${requiredSpecs.join('/')}`)
+        factors.push(`specialized in ${requiredSpecs.join('/')}`)
       }
 
-      if (
-        severity === 'critical' &&
-        !isStale &&
-        candidate.icu_beds === 0
-      ) {
-        penalty += 10
-        factors.push('critical case with 0 ICU beds (+10)')
-      }
+      const score = route.durationMin + penalty
 
       return {
         hospital: candidate,
-        score: route.durationMin + penalty,
+        score,
         distanceKm: route.distanceKm,
         etaMinutes: route.durationMin,
         etaSource: route.source,
         geometry: route.geometry,
         factors,
       }
-    },
+    }
   )
 
-  // Identify ETA groups containing stale hospitals.
-  const staleHospitalIds = new Set(
-    eligible
-      .filter((item) => item.isStale)
-      .map((item) => item.candidate.id),
-  )
-
-  const staleEtaGroups = new Set(
-    scoredList
-      .filter((item) => staleHospitalIds.has(item.hospital.id))
-      .map((item) => item.etaMinutes),
-  )
-
-  // Lower scores are better.
-  // Score includes ETA and all applicable penalties.
+  // Sort: lower score wins; tie-break: lower distanceKm, then hospital name
   scoredList.sort((a, b) => {
-    if (a.score !== b.score) {
-      return a.score - b.score
-    }
-
-    if (a.etaMinutes !== b.etaMinutes) {
-      return a.etaMinutes - b.etaMinutes
-    }
-
-    // Ignore bed counts when an ETA group contains stale data.
-    if (staleEtaGroups.has(a.etaMinutes)) {
-      return a.hospital.name.localeCompare(b.hospital.name)
-    }
-
-    const bedsA =
-      typeof a.hospital.beds === 'number'
-        ? a.hospital.beds
-        : Number.NEGATIVE_INFINITY
-
-    const bedsB =
-      typeof b.hospital.beds === 'number'
-        ? b.hospital.beds
-        : Number.NEGATIVE_INFINITY
-
-    if (bedsA !== bedsB) {
-      return bedsB - bedsA
-    }
-
+    if (a.score !== b.score) return a.score - b.score
+    if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm
     return a.hospital.name.localeCompare(b.hospital.name)
   })
 

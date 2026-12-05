@@ -15,3 +15,7 @@ The AI asks for the contact phone before the patient name, then reads out the nu
 The review form stays open if submission fails, so the caller can correct the details and retry without restarting the call. Starting a new call clears prior contact fields.
 
 This is an academic simulation only, not a real emergency dispatch service.
+
+
+## Combined consciousness / breathing answer
+A standalone `no` to the combined question “is the patient conscious and breathing?” is interpreted as unconscious but breathing (`conscious=false`, `breathing=true`) and the AI proceeds to the next missing detail. Explicit answers such as “unconscious and not breathing” continue to populate the two clinical fields separately.

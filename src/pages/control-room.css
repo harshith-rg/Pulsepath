@@ -213,3 +213,50 @@
 
 /* Incident report layout inspired by Incident EMG-2026-0028 */
 .incident-dossier{padding:18px;background:#0b1422}.incident-dossier-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;padding:5px 2px 17px;border-bottom:1px solid #203148}.incident-dossier-head h2{font-size:22px;margin:6px 0}.incident-dossier-head p{font-size:11px;color:#91a6c0;line-height:1.5}.incident-progress{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:16px 0}.incident-progress-step{display:flex;flex-direction:column;gap:5px;padding:10px;border:1px solid #22354b;background:#101d2e;border-radius:9px;min-width:0}.incident-progress-step b{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:#26384c;color:#9fb2c8;font-size:10px}.incident-progress-step.active b{background:#0e766e;color:#e4fffa}.incident-progress-step span{font-size:10px;font-weight:800;color:#e5effc}.incident-progress-step small{font-size:9px;color:#8ea3bd;overflow-wrap:anywhere}.incident-detail-section{border:1px solid #203148;background:#0e1a2a;border-radius:10px;padding:15px;margin:10px 0}.incident-detail-title{display:flex;justify-content:space-between;gap:10px;align-items:center;color:#71d8dc;font-size:9px;letter-spacing:1.2px;font-weight:800}.incident-detail-title b{color:#dce9f8;letter-spacing:.3px;text-align:right;font-size:10px}.incident-context{font-size:11px;color:#b6c8dc;line-height:1.6;margin:12px 0}.incident-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.incident-facts>div{min-width:0;background:#111f31;border:1px solid #1f344b;border-radius:7px;padding:10px}.incident-facts small,.incident-facts strong{display:block}.incident-facts small{font-size:9px;color:#8299b4;margin-bottom:5px}.incident-facts strong{font-size:10px;color:#e4edf8;overflow-wrap:anywhere;line-height:1.5}.alerts-register{margin-top:20px}.alerts-register-scroll{overflow-x:auto}.alerts-register-table{width:100%;border-collapse:collapse;min-width:1050px}.alerts-register-table th{background:#0a1421;color:#7890aa;text-align:left;font-size:8px;letter-spacing:.8px;padding:13px 11px;white-space:nowrap}.alerts-register-table td{border-top:1px solid #1c2c40;padding:12px 11px;color:#aebfd3;font-size:9px;max-width:190px;overflow-wrap:anywhere}.alerts-register-table tbody tr{cursor:pointer}.alerts-register-table tbody tr:hover,.alerts-register-table tbody tr.selected{background:#13263a}.alerts-register-table td strong{color:#eaf3ff}.alert-type-cell{display:flex;gap:6px;align-items:center}.map-popup-facts{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:10px 0}.map-popup-facts span{background:#eef4fa;border-radius:5px;padding:6px;font-size:11px;overflow-wrap:anywhere}.map-popup-facts b{display:block;color:#52647a;font-size:9px;margin-bottom:2px}.map-directory-popup{min-width:220px;max-width:300px}.alerts-satellite-map .leaflet-container{border-radius:0 0 10px 10px}@media(max-width:700px){.incident-progress{grid-template-columns:repeat(2,minmax(0,1fr))}.incident-facts{grid-template-columns:1fr}.incident-dossier{padding:12px}}
+
+/* ---------- Live traffic satellite map (Bengaluru) ---------- */
+.af-traffic-map{position:relative;width:100%;background:#0b1b2d;border-radius:12px;overflow:hidden;isolation:isolate}
+.af-traffic-map-host{position:absolute;inset:0}
+.af-map-icon{background:transparent!important;border:0!important}
+.af-map-icon svg{display:block;filter:drop-shadow(0 2px 3px rgba(0,0,0,.55))}
+.af-traffic-legend{position:absolute;left:10px;bottom:10px;z-index:800;display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;max-width:calc(100% - 20px);padding:7px 10px;border-radius:9px;background:rgba(8,18,32,.86);border:1px solid #1d3351;color:#dbe8f7;font-size:10px;backdrop-filter:blur(4px)}
+.af-traffic-legend span{display:flex;align-items:center;gap:5px}
+.af-traffic-legend i{display:inline-block;width:18px;height:5px;border-radius:3px}
+.af-traffic-legend small{flex-basis:100%;color:#8fa8c6;font-size:9px;line-height:1.35}
+.af-traffic-toggle{border:1px solid #2b4a73;background:#12233b;color:#9fb6d3;font-size:10px;font-weight:700;padding:4px 9px;border-radius:6px;cursor:pointer}
+.af-traffic-toggle.on{background:#15407a;border-color:#3b82f6;color:#fff}
+.legend-hospital-pin{background:#dc2626;color:#fff;border:2px solid #fff;border-radius:50% 50% 50% 0!important;transform:rotate(-45deg);width:17px!important;height:17px!important;font-size:9px!important}
+.legend-start{background:#1a73e8;border:3px solid #fff;box-shadow:0 0 0 3px #1a73e855;width:15px!important;height:15px!important}
+.legend-route-line{display:inline-block;width:26px;height:6px;border-radius:3px;background:linear-gradient(90deg,#1a73e8 0 45%,#ef4444 45% 70%,#1a73e8 70%);border:1px solid #fff}
+.af-popup .leaflet-popup-content-wrapper{border-radius:10px}
+.af-popup .map-popup-card{color:#0f172a}
+.control-room-live-map{border:1px solid #1b3150}
+
+/* ---------- Dijkstra dispatch route panel ---------- */
+.dispatch-route-panel{margin-top:12px}
+.dispatch-route-stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.dispatch-route-note{grid-column:1/-1;padding:10px 12px;border-radius:9px;background:#0f2742;border:1px solid #1d4a7d;color:#bcd6f5;font-size:11px}
+.dispatch-route-note.warn{background:#3a2a0c;border-color:#8a5a12;color:#fde2a8}
+.dispatch-retry{margin-left:10px;border:1px solid #d9a441;background:transparent;color:#fde2a8;border-radius:6px;padding:3px 9px;font-size:10px;cursor:pointer}
+.dispatch-route-card{padding:11px 13px;border-radius:10px;background:#0c1c33;border:1px solid #1d3a63}
+.dispatch-route-card.fastest{border-color:#1a73e8;box-shadow:inset 0 0 0 1px #1a73e855}
+.dispatch-route-card .drc-tag{display:block;font-size:9px;letter-spacing:.6px;color:#7fb3ff;margin-bottom:5px}
+.dispatch-route-card.shortest .drc-tag{color:#b9a2ff}
+.dispatch-route-card strong{display:block;font-size:21px;color:#f0f6ff}
+.dispatch-route-card small{display:block;margin-top:4px;font-size:10px;color:#8fa8c6;line-height:1.4}
+.dispatch-route-foot{margin:8px 2px 0;font-size:10px;line-height:1.5;color:#7f97b5}
+.assign-route-preview{margin:14px 0 8px}
+.assign-route-preview h4{margin:0 0 4px}
+.fleet-preview-action{margin-right:8px;border:1px solid #2b4a73;background:#12233b;color:#9fc4f5;border-radius:7px;padding:6px 10px;font-size:11px;cursor:pointer}
+.fleet-preview-action:hover{background:#17335a}
+@media(max-width:700px){.dispatch-route-stats{grid-template-columns:1fr}}
+.dispatch-route-legend{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 2px 0;font-size:10px;color:#c5d6ea}
+.dispatch-route-legend span{display:flex;align-items:center;gap:5px}
+.dispatch-route-legend i{display:inline-block;width:20px;height:5px;border-radius:3px}
+.auto-assign-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 14px;padding:10px 14px;border-radius:10px;background:#0f1f36;border:1px solid #1d3351;color:#dbe8f7;font-size:12px}
+.auto-assign-bar label{display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600}
+.auto-assign-bar small{color:#8fa8c6;font-size:11px}
+.auto-assign-bar .auto-assign-last{margin-left:auto;color:#7dd3fc}
+.cr-alert-map-layout.cr-alert-no-map{grid-template-columns:1fr}
+
+.cr-sim-controls{display:flex;justify-content:flex-end;gap:8px;padding:10px 0}.cr-sim-controls button{border:1px solid rgba(59,130,246,.3);background:#eff6ff;color:#174a86;border-radius:8px;padding:8px 12px;font-size:.75rem;font-weight:800;cursor:pointer}.cr-sim-controls button:first-child{background:#1769c2;color:#fff;border-color:#1769c2}

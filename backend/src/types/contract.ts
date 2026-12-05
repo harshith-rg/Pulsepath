@@ -63,27 +63,10 @@ export interface AssignedAmbulance {
 export interface StatusEvent {
   status: CaseStatus
   at: string // ISO 8601
-  note?: string
-}
-
-export interface RouteSegment {
-  origin: LatLng
-  destination: LatLng
-  distanceKm: number
-  durationMin: number
-  polyline: [number, number][]
-  source: 'python_astar' | 'haversine_estimate' | 'co_located_estimate' | 'python' | 'graph' | 'haversine' | 'haversine_fallback' | 'osrm' | 'ors' | string
-  isRoadRoute?: boolean
-  assumptions?: {
-    averageSpeedKmh: number
-    liveTraffic: boolean
-    routingAlgorithm: string
-  }
 }
 
 export interface EmergencyCase {
   id: string // server-generated, e.g. "EMG-2026-0001"
-  caseCode?: string
   type: EmergencyTypeId
   severity: Severity
   reporterName: string
@@ -95,11 +78,6 @@ export interface EmergencyCase {
   hospital?: Hospital
   hospitalReason?: string // why this hospital was recommended
   etaMinutes?: number // ESTIMATE only — no live traffic
-  routePolyline?: [number, number][]
-  routeDistanceKm?: number
-  etaSource?: string
-  routeA?: RouteSegment | null
-  routeB?: RouteSegment | null
   createdAt: string
   history: StatusEvent[]
   cancelReason?: string
@@ -134,7 +112,7 @@ export interface Ambulance extends Partial<LatLng> {
 
 export interface AlertItem {
   id: string
-  type: 'dispatch' | 'hospital' | 'system' | 'no_ambulance' | 'emergency_reported'
+  type: 'dispatch' | 'hospital' | 'system' | 'no_ambulance'
   message: string
   caseId?: string
   createdAt: string

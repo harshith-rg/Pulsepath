@@ -1,4 +1,4 @@
-import { test } from 'vitest'
+import test from 'node:test'
 import assert from 'node:assert/strict'
 import { RuleExtractor } from './extractor'
 import { missingSlots, nextQuestion } from './slotFilling'
@@ -98,7 +98,29 @@ test('public tracking projection exposes reporter contact only through the secur
   assert.equal(serialized.includes('secret'), false)
 })
 
-test('special context prompt maps numeric selections to the requested emergency categories', async () => {
-  const { nextQuestion } = await import('./slotFilling')
-  assert.match(nextQuestion(['specialContext']), /1 Road accident.*2 Heart attack.*11 Other/s)
+test('special context prompt points the caller to the on-screen options', () => {
+  assert.match(nextQuestion(['specialContext']), /special context/i)
+})
+
+test('special context answers resolve for every button label, numbers, and keywords like "fire"', async () => {
+  const { resolveSpecialContext, SPECIAL_CONTEXT_OPTIONS } = await import('./slotFilling')
+  // every canonical option resolves to itself, and by its 1-based number
+  SPECIAL_CONTEXT_OPTIONS.forEach((option, i) => {
+    assert.equal(resolveSpecialContext(option), option)
+    assert.equal(resolveSpecialContext(String(i + 1)), option)
+  })
+  // the exact labels used by the call-screen buttons
+  assert.equal(resolveSpecialContext('Burns / fire'), 'Burns')
+  assert.equal(resolveSpecialContext('Pregnancy emergency'), 'Pregnancy-related emergency')
+  assert.equal(resolveSpecialContext('Other emergency'), 'Other')
+  assert.equal(resolveSpecialContext('Heart attack / chest pain'), 'Heart attack / chest pain')
+  assert.equal(resolveSpecialContext('Fall / fracture'), 'Fall / fracture')
+  // short spoken or typed answers
+  assert.equal(resolveSpecialContext('fire'), 'Burns')
+  assert.equal(resolveSpecialContext('Fire!'), 'Burns')
+  assert.equal(resolveSpecialContext('option six'), 'Burns')
+  assert.equal(resolveSpecialContext('none'), 'None')
+  // unmatched / out-of-range answers are not silently accepted
+  assert.equal(resolveSpecialContext('purple elephant'), undefined)
+  assert.equal(resolveSpecialContext('12'), undefined)
 })

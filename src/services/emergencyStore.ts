@@ -1,5 +1,5 @@
 import hospitalDirectory from '../data/hospital_directory.json'
-import { EMERGENCY_TYPES, type EmergencyTypeId, type CaseStatus } from '../types/contract'
+import { EMERGENCY_TYPES, type EmergencyTypeId } from '../types/contract'
 
 export type EmergencyStatus =
   | 'NEW'
@@ -73,7 +73,6 @@ export interface EmergencyRecord {
   hospital: HospitalInfo | null
   assignedAmbulance: AmbulanceUnit | null
   status: EmergencyStatus
-  rawStatus?: CaseStatus
   createdAt: string
   timeString: string
   acknowledgedAt?: string
@@ -83,11 +82,6 @@ export interface EmergencyRecord {
   isSimulatedMovementActive?: boolean
   simulatedProgress?: number // 0 to 100
   etaMinutes?: number
-  routePolyline?: [number, number][]
-  routeA?: any
-  routeB?: any
-  routeDistanceKm?: number
-  etaSource?: string
 }
 
 const STORAGE_KEY = 'aidflow-control-reports-v2'
@@ -694,14 +688,17 @@ class EmergencyStore {
 
   public assignAmbulanceToEmergency(
     emergencyId: string,
-    ambulanceId: string
+    ambulanceId: string,
+    unitHint?: AmbulanceUnit
   ): EmergencyRecord | null {
     const fleet = this.getFleet()
-    const ambulance = fleet.find((a) => a.id === ambulanceId)
+    const ambulance = fleet.find((a) => a.id === ambulanceId) ?? unitHint
     if (!ambulance) return null
+    // units from the 300-vehicle demo dataset are not in the stored fleet yet: add them
+    const baseFleet = fleet.some((a) => a.id === ambulanceId) ? fleet : [...fleet, ambulance]
 
     // Update fleet unit status
-    const updatedFleet = fleet.map((a) =>
+    const updatedFleet = baseFleet.map((a) =>
       a.id === ambulanceId ? { ...a, status: 'On assignment' as const } : a
     )
     this.saveFleet(updatedFleet)
@@ -721,6 +718,8 @@ class EmergencyStore {
         const eta = Math.max(2, Math.round((dist / 35) * 60))
         target = {
           ...item,
+          // Ensure a destination is confirmed before the dispatch pre-alert is sent.
+          hospital: item.hospital ?? findRecommendedHospital(item.location.lat, item.location.lng, item.typeId),
           assignedAmbulance: ambulance,
           status: 'AMBULANCE ASSIGNED' as const,
           etaMinutes: eta,

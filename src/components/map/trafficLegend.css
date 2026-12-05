@@ -1,0 +1,26 @@
+/* Shared by every map that shows the AidFlow traffic legend (imported by TrafficLegend.tsx). */
+.af-legend-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.af-legend-item i{display:inline-block;width:26px;height:6px;border-radius:3px;box-shadow:0 0 0 1.5px rgba(6,16,28,.95)}
+.af-legend-item b{font-weight:800;letter-spacing:.03em}
+.af-legend-item em{font-style:normal;opacity:.6;font-size:.88em;margin-left:2px}
+
+.af-traffic-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px;color:#8fa8c6;font-size:10px;line-height:1.4}
+.af-traffic-status-loading{color:#9cc4ff}
+.af-traffic-status-partial{color:#ffd778}
+.af-traffic-status-error{color:#ffaba3;font-weight:600}
+.af-spinner{display:inline-block;width:10px;height:10px;border:2px solid rgba(156,196,255,.35);border-top-color:#9cc4ff;border-radius:50%;animation:af-spin .8s linear infinite}
+@keyframes af-spin{to{transform:rotate(360deg)}}
+.af-traffic-retry{border:1px solid #ef4444;background:#3a1418;color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:5px;cursor:pointer}
+.af-traffic-retry:hover{background:#5b1d22}
+
+.af-traffic-toggle{border:1px solid #2b4a73;background:#12233b;color:#9fb6d3;font-size:10px;font-weight:700;padding:4px 9px;border-radius:6px;cursor:pointer}
+.af-traffic-toggle.on{background:#15407a;border-color:#3b82f6;color:#fff}
+.af-traffic-toggle.on.state-loading,.af-traffic-toggle.on.state-off{background:#1b3556;border-color:#5f8fd0;color:#cfe2ff}
+.af-traffic-toggle.on.state-partial{background:#4d3a0a;border-color:#f5b82e;color:#fff}
+.af-traffic-toggle.on.state-error{background:#5b1d1d;border-color:#ef4444;color:#fff}
+.af-traffic-toggle.on.state-zoom{background:#243247;border-color:#5b7396;color:#dbe8f7}
+
+.acm-dot-route{background:#1a73e8;border:2px solid #fff;box-sizing:border-box}
+.acm-legend .af-legend-item i{width:26px;height:6px;border-radius:3px;font-size:0}
+.acm-legend .af-traffic-toggle{align-self:center}
+.acm-panel .af-traffic-status{margin-top:8px;font-size:.72rem}

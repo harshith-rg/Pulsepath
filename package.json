@@ -4,17 +4,18 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "npm run dev:full",
-    "dev:all": "concurrently -n user,control,backend -c cyan,magenta,green \"npm run dev:user\" \"npm run dev:control\" \"npm --prefix backend run dev\"",
-    "dev:full": "concurrently -n user,control,backend,python -c cyan,magenta,green,yellow \"npm run dev:user\" \"npm run dev:control\" \"npm --prefix backend run dev\" \"npm run dev:python\"",
-    "dev:python": "python -m uvicorn app.main:app --port 8000 --reload",
+    "dev": "npm run dev:all",
+    "dev:all": "concurrently -k \"npm run dev:user\" \"npm run dev:control\" \"npm --prefix backend run dev\"",
+    "dev:python": "python -m uvicorn app.main:app --app-dir services/routing-python --port 8000 --reload",
+    "dev:full": "concurrently -k \"npm run dev:user\" \"npm run dev:control\" \"npm --prefix backend run dev\" \"npm run dev:python\"",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit",
-    "typecheck:all": "tsc --noEmit && npm --prefix backend run typecheck",
+    "typecheck": "tsc --noEmit && npm --prefix backend run typecheck",
     "test": "npm --prefix backend test",
     "dev:user": "vite --config vite.user.config.ts --host 0.0.0.0 --strictPort",
-    "dev:control": "vite --config vite.control.config.ts --host 0.0.0.0 --strictPort"
+    "dev:control": "vite --config vite.control.config.ts --host 0.0.0.0 --strictPort",
+    "test:frontend": "vitest run",
+    "calibrate:traffic": "tsx scripts/calibrate-traffic.ts"
   },
   "dependencies": {
     "leaflet": "^1.9.4",
@@ -30,7 +31,12 @@
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.1",
     "concurrently": "^10.0.6",
+    "tsx": "^4.23.15",
     "typescript": "^5.5.4",
-    "vite": "^5.4.0"
+    "vite": "^5.4.0",
+    "vitest": "^2.1.9"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true
   }
 }

@@ -5,15 +5,6 @@ import { z } from 'zod'
 dotenv.config({ path: path.resolve(__dirname, '../../.env') })
 dotenv.config()
 
-// z.coerce.boolean() turns any non-empty string (including "false") into true,
-// so parse env booleans explicitly.
-const envBoolean = (fallback: boolean) =>
-  z.preprocess((value) => {
-    if (value === undefined || value === '') return fallback
-    if (typeof value === 'boolean') return value
-    return !['false', '0', 'no', 'off'].includes(String(value).trim().toLowerCase())
-  }, z.boolean())
-
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -29,13 +20,10 @@ const schema = z.object({
   HOSPITAL_STALE_HOURS: z.coerce.number().int().positive().optional(),
   ROUTING_PROVIDER: z.enum(['haversine', 'graph', 'osrm', 'ors', 'python']).default('graph'),
   PYTHON_ROUTING_URL: z.string().optional().default(''),
-  ROUTING_SPEED_KMH: z.coerce.number().positive().default(30),
+  ROUTING_SPEED_KMH: z.coerce.number().positive().default(35),
   OSRM_URL: z.string().optional().default(''),
   ORS_API_KEY: z.string().optional().default(''),
-  SIMULATION_ENABLED: envBoolean(true),
-  // Simulated ambulance crews accept offers and drive cases to completion (no driver app in this demo).
-  DEMO_AUTOPILOT: envBoolean(true),
-  DEMO_AUTOPILOT_ACCEPT_MS: z.coerce.number().int().nonnegative().default(4000),
+  SIMULATION_ENABLED: z.coerce.boolean().default(true),
   AI_EXTRACTOR: z.enum(['rules', 'llm']).default('rules'),
   TELEPHONY_PROVIDER: z.enum(['simulated'], {
     errorMap: () => ({ message: "Only 'simulated' TELEPHONY_PROVIDER is supported. Real telephony providers are disallowed." }),
@@ -44,22 +32,7 @@ const schema = z.object({
   CALL_RING_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   JWT_SECRET: z.string().min(16, 'JWT_SECRET is required and must be at least 16 characters'),
   JWT_EXPIRES_IN: z.string().default('12h'),
-  SEED_DEMO_PASSWORD: z.string().min(8).optional().default('ChangeMe123!'),
-  DEMO_ADMIN_PASSWORD: z.string().min(8).optional(),
-  DEMO_HOSPITAL_PASSWORD: z.string().min(8).optional(),
-  DEMO_PATIENT_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER1_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER2_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER3_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER4_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER5_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER6_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER7_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER8_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER9_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER10_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER11_PASSWORD: z.string().min(8).optional(),
-  DEMO_DRIVER12_PASSWORD: z.string().min(8).optional(),
+  SEED_DEMO_PASSWORD: z.string().min(8).default('ChangeMe123!'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
 })
 

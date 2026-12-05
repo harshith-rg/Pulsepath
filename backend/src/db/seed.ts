@@ -27,44 +27,13 @@ const DEMO_AMBULANCES = [
   { label: 'AMB-12', plate: 'DEMO-0012', lat: 13.01, lng: 77.65, status: 'available' },
 ] as const
 
-const ACCOUNT_ENV_MAP: Record<string, string> = {
-  'admin@aidflow.demo': 'DEMO_ADMIN_PASSWORD',
-  'hospital@aidflow.demo': 'DEMO_HOSPITAL_PASSWORD',
-  'patient@aidflow.demo': 'DEMO_PATIENT_PASSWORD',
-  'driver1@aidflow.demo': 'DEMO_DRIVER1_PASSWORD',
-  'driver2@aidflow.demo': 'DEMO_DRIVER2_PASSWORD',
-  'driver3@aidflow.demo': 'DEMO_DRIVER3_PASSWORD',
-  'driver4@aidflow.demo': 'DEMO_DRIVER4_PASSWORD',
-  'driver5@aidflow.demo': 'DEMO_DRIVER5_PASSWORD',
-  'driver6@aidflow.demo': 'DEMO_DRIVER6_PASSWORD',
-  'driver7@aidflow.demo': 'DEMO_DRIVER7_PASSWORD',
-  'driver8@aidflow.demo': 'DEMO_DRIVER8_PASSWORD',
-  'driver9@aidflow.demo': 'DEMO_DRIVER9_PASSWORD',
-  'driver10@aidflow.demo': 'DEMO_DRIVER10_PASSWORD',
-  'driver11@aidflow.demo': 'DEMO_DRIVER11_PASSWORD',
-  'driver12@aidflow.demo': 'DEMO_DRIVER12_PASSWORD',
-}
-
-export function getRequiredAccountPassword(email: string): string {
-  const envKey = ACCOUNT_ENV_MAP[email]
-  if (!envKey) {
-    throw new Error(`No demo environment credential variable mapped for account: ${email}`)
-  }
-  const password = process.env[envKey] || (env as Record<string, any>)[envKey]
-  if (!password || typeof password !== 'string' || password.trim().length < 8) {
-    throw new Error(
-      `Missing required environment variable ${envKey} for demo user ${email}. Each demo account requires an independent password of at least 8 characters.`,
-    )
-  }
-  return password.trim()
-}
-
 async function seed() {
   const existing = await pool.query('SELECT count(*)::int AS n FROM users')
   if (existing.rows[0].n > 0) {
     logger.warn('Database already has users, skipping seed. Run "npm run db:reset" for a clean demo database.')
     return
   }
+  const hash = bcrypt.hashSync(env.SEED_DEMO_PASSWORD, 10)
 
   const hospitalIds: string[] = []
   for (const h of DEMO_HOSPITALS) {
@@ -76,16 +45,13 @@ async function seed() {
     hospitalIds.push(r.rows[0].id)
   }
 
-  const addUser = async (email: string, role: string, name: string, hospitalId: string | null = null) => {
-    const rawPassword = getRequiredAccountPassword(email)
-    const passwordHash = await bcrypt.hash(rawPassword, 10)
-    return (
+  const addUser = async (email: string, role: string, name: string, hospitalId: string | null = null) =>
+    (
       await pool.query(
         `INSERT INTO users (email, password_hash, role, name, hospital_id) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-        [email, passwordHash, role, name, hospitalId],
+        [email, hash, role, name, hospitalId],
       )
     ).rows[0].id as string
-  }
 
   await addUser('admin@aidflow.demo', 'admin', 'Demo Control Room')
   await addUser('patient@aidflow.demo', 'patient', 'Demo Patient')
@@ -101,7 +67,7 @@ async function seed() {
     )
   }
   logger.info(
-    `Seeded ${DEMO_HOSPITALS.length} hospitals, ${DEMO_AMBULANCES.length} ambulances and ${3 + DEMO_AMBULANCES.length} users with independent per-account credentials.`,
+    `Seeded ${DEMO_HOSPITALS.length} hospitals, ${DEMO_AMBULANCES.length} ambulances and ${3 + DEMO_AMBULANCES.length} users (demo password from SEED_DEMO_PASSWORD).`,
   )
 }
 

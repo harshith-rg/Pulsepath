@@ -4,7 +4,7 @@ import { pool, withTransaction } from '../../db/pool'
 import { badRequest, notFound } from '../../utils/errors'
 import { LLMExtractor, RuleExtractor, type ExtractedSlots } from './extractor'
 import { env } from '../../config/env'
-import { missingSlots, nextQuestion, SPECIAL_CONTEXT_OPTIONS } from './slotFilling'
+import { missingSlots, nextQuestion, resolveSpecialContext } from './slotFilling'
 import { triage } from './triage'
 import { emitToRoom } from '../../realtime/events'
 import { getEmergencyCase } from '../emergencies/emergencies.service'
@@ -16,30 +16,19 @@ import { logger } from '../../utils/logger'
 export const aicallRouter = Router()
 const ruleExtractor = new RuleExtractor()
 const llmExtractor = new LLMExtractor()
-// Per-IP sliding-window limits for the public demo endpoints. Each action has its
-// own budget: a single complete call needs ~10 turn/finalize requests, and the
-// tracking page polls afterwards, so one shared 12/min bucket locked callers out.
-function slidingWindowLimiter(max: number, windowMs = 60_000) {
-  const hits = new Map<string, number[]>()
-  return (req: any, res: any, next: any) => {
-    const key = req.ip ?? 'unknown'
-    const now = Date.now()
-    const recent = (hits.get(key) ?? []).filter((t) => now - t < windowMs)
-    if (recent.length >= max) {
-      hits.set(key, recent)
-      return res.status(429).json({ error: { code: 'RATE_LIMIT', message: 'Too many demo call requests. Please wait a minute.' } })
-    }
-    recent.push(now); hits.set(key, recent); next()
-  }
+const sessions = new Map<string, number[]>()
+const publicStrictRateLimiter = (req: any, res: any, next: any) => {
+  const key = req.ip ?? 'unknown'
+  const now = Date.now()
+  const recent = (sessions.get(key) ?? []).filter((t) => now - t < 60_000)
+  if (recent.length >= 12) return res.status(429).json({ error: { code: 'RATE_LIMIT', message: 'Too many demo call requests. Please wait a minute.' } })
+  recent.push(now); sessions.set(key, recent); next()
 }
-const callStartLimiter = slidingWindowLimiter(8)
-const callTurnLimiter = slidingWindowLimiter(60)
-const trackingLimiter = slidingWindowLimiter(120)
 const startSchema = aiCallStartSchema
 const turnSchema = aiCallTurnSchema
 const safeSlots = (s: any) => ({ type: s.type, description: s.description, patientCount: s.patientCount, conscious: s.conscious, breathing: s.breathing, lat: s.lat, lng: s.lng, locationText: s.locationText, callerName: s.callerName, callerPhone: s.callerPhone, specialContext: s.specialContext })
 
-aicallRouter.post('/ai-calls/start', callStartLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/start', publicStrictRateLimiter, async (req, res, next) => {
   try {
     const input = startSchema.parse(req.body)
     const { rows } = await pool.query(
@@ -53,7 +42,7 @@ aicallRouter.post('/ai-calls/start', callStartLimiter, async (req, res, next) =>
   } catch (err) { next(err) }
 })
 
-aicallRouter.post('/ai-calls/:id/turn', callTurnLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/:id/turn', publicStrictRateLimiter, async (req, res, next) => {
   try {
     const input = turnSchema.parse(req.body)
     const { rows } = await pool.query('SELECT id, slots, status FROM call_sessions WHERE id = $1', [req.params.id])
@@ -95,11 +84,12 @@ aicallRouter.post('/ai-calls/:id/turn', callTurnLimiter, async (req, res, next) 
           extracted.conscious = true
           extracted.breathing = true
         } else if (saysNo) {
-          // "No" to a compound question is ambiguous: do not guess.
-          delete extracted.conscious
-          delete extracted.breathing
-          clarificationReply =
-            'Please clarify: is the patient unconscious but breathing, conscious but not breathing, or both unconscious and not breathing?'
+          // In this demo flow, a standalone "no" answers the combined
+          // "is the patient conscious and breathing?" question as:
+          // unconscious, but still breathing. Keep the two clinical slots
+          // separate so triage can apply the correct priority.
+          extracted.conscious = false
+          extracted.breathing = true
         } else if (saysUnconscious && saysNotBreathing) {
           extracted.conscious = false
           extracted.breathing = false
@@ -167,34 +157,10 @@ aicallRouter.post('/ai-calls/:id/turn', callTurnLimiter, async (req, res, next) 
       // Special context: only parse a numbered choice when this is the
       // current question, never merely because this field is still missing.
       else if (activeSlot === 'specialContext') {
-        const choiceText = normalizedAnswer
-          .replace(/^(?:option|number|press)\s+/i, '')
-          .trim()
-        const numberWords: Record<string, string> = {
-          zero: '0', none: '0', one: '1', two: '2', three: '3',
-          four: '4', five: '5', six: '6', seven: '7',
-          eight: '8', nine: '9', ten: '10', eleven: '11',
-        }
-        const selected = numberWords[choiceText] ?? choiceText
-
-        if (selected === '0' || choiceText === 'no special context') {
-          extracted.specialContext = 'None'
-        } else if (/^\d{1,2}$/.test(selected)) {
-          const index = Number(selected)
-          if (index >= 1 && index <= SPECIAL_CONTEXT_OPTIONS.length) {
-            extracted.specialContext = SPECIAL_CONTEXT_OPTIONS[index - 1]
-          }
-        } else {
-          const contextAliases: Record<string, string> = {
-            'burns / fire': 'Burns',
-            'pregnancy emergency': 'Pregnancy-related emergency',
-            'other emergency': 'Other',
-          }
-          const normalizedContext = contextAliases[choiceText] ?? choiceText
-          const matchedContext = SPECIAL_CONTEXT_OPTIONS.find(
-            (option) => option.toLowerCase() === normalizedContext,
-          )
-          if (matchedContext) extracted.specialContext = matchedContext
+        const context = resolveSpecialContext(answer)
+        if (context) extracted.specialContext = context
+        else {
+          clarificationReply = 'Sorry, I could not match that to a special context option. Please tap one of the options shown below, or say or type a number from 1 to 11 (or "none").'
         }
       }
     }
@@ -217,7 +183,7 @@ aicallRouter.post('/ai-calls/:id/turn', callTurnLimiter, async (req, res, next) 
   } catch (err) { next(err) }
 })
 
-aicallRouter.post('/ai-calls/:id/finalize', callTurnLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/:id/finalize', publicStrictRateLimiter, async (req, res, next) => {
   try {
     aiCallFinalizeSchema.parse(req.body ?? {})
     const { rows } = await pool.query('SELECT * FROM call_sessions WHERE id = $1', [req.params.id])
@@ -279,39 +245,40 @@ aicallRouter.post('/ai-calls/:id/finalize', callTurnLimiter, async (req, res, ne
       await client.query(`UPDATE call_sessions SET status='completed', emergency_id=$2, caller_number=$3, caller_name=$4, updated_at=now() WHERE id=$1`, [req.params.id, e.id, reporterPhone, reporterName])
       return { emergency: e, alertId: alert.rows[0].id, hospital }
     })
-    // The database transaction above is the source of truth. A failure while
-    // building the optional rich socket payload must not turn a successfully
-    // registered emergency into a 500 response (which invites duplicate reports).
-    try {
-      const registeredCase = await getEmergencyCase(created.emergency.id)
-      emitToRoom('role:admin', 'case:created', {
-        caseId: created.emergency.case_code,
-        emergency: registeredCase,
-      })
-    } catch (projectionError) {
-      logger.error(
-        { err: projectionError, emergencyId: created.emergency.id },
-        'AI-call case projection failed after registration',
-      )
-    }
-    void startDispatch(created.emergency.id).catch((dispatchError) => logger.error({ err: dispatchError, emergencyId: created.emergency.id }, 'AI-call dispatch start failed'))
-    emitToRoom('role:admin', 'alert:new', { id: created.alertId, type: 'emergency_reported', message: alertMessage, emergencyId: created.emergency.id, targetRole: 'admin', createdAt: new Date().toISOString() })
-    if (created.hospital) emitToRoom(`hospital:${created.hospital.id}`, 'hospital:incoming', { hospitalId: created.hospital.id, caseId: created.emergency.id, ambulanceId: '', etaMinutes: created.emergency.eta_minutes ?? 0, emergencyType, severity })
+    // The database transaction above is the source of truth. Answer the caller NOW so the
+    // "emergency reported" screen opens immediately; the Control Room notifications follow right after.
     res.status(201).json({
       caseCode: created.emergency.case_code, trackingToken: token, etaMinutes: created.emergency.eta_minutes,
       severity, agentClosingMessage: `Help is on the way in this demo workflow. Your case ID is ${created.emergency.case_code}. Open your tracking page for status updates.`,
     })
+    // Nothing below may fail the request: the response has already been sent.
+    try {
+      void startDispatch(created.emergency.id).catch((dispatchError) => logger.error({ err: dispatchError, emergencyId: created.emergency.id }, 'AI-call dispatch start failed'))
+      try {
+        const registeredCase = await getEmergencyCase(created.emergency.id)
+        emitToRoom('role:admin', 'case:created', { caseId: created.emergency.case_code, emergency: registeredCase })
+      } catch (projectionError) {
+        // The case-created event contract requires the full projected case.
+        // Do not emit a malformed partial payload; the alert event below still
+        // notifies the Control Room and it can refresh its case list.
+        logger.error({ err: projectionError, emergencyId: created.emergency.id }, 'AI-call case projection failed after registration')
+      }
+      emitToRoom('role:admin', 'alert:new', { id: created.alertId, type: 'emergency_reported', message: alertMessage, emergencyId: created.emergency.id, targetRole: 'admin', createdAt: new Date().toISOString() })
+      if (created.hospital) emitToRoom(`hospital:${created.hospital.id}`, 'hospital:incoming', { hospitalId: created.hospital.id, caseId: created.emergency.id, ambulanceId: '', etaMinutes: created.emergency.eta_minutes ?? 0, emergencyType, severity })
+    } catch (notifyError) {
+      logger.error({ err: notifyError, emergencyId: created.emergency.id }, 'AI-call post-registration notifications failed')
+    }
   } catch (err) { next(err) }
 })
 
-aicallRouter.post('/ai-calls/:id/abandon', callTurnLimiter, async (req, res, next) => {
+aicallRouter.post('/ai-calls/:id/abandon', publicStrictRateLimiter, async (req, res, next) => {
   try {
     await pool.query(`UPDATE call_sessions SET status='failed', updated_at=now() WHERE id=$1 AND status='active'`, [req.params.id])
     res.status(204).end()
   } catch (err) { next(err) }
 })
 
-aicallRouter.get('/track/:token', trackingLimiter, async (req, res, next) => {
+aicallRouter.get('/track/:token', publicStrictRateLimiter, async (req, res, next) => {
   try {
     const hash = hashTrackingToken(req.params.token)
     const { rows } = await pool.query(

@@ -7,8 +7,10 @@ import ReportEmergency from './pages/ReportEmergency'
 import TrackCase from './pages/TrackCase'
 import ControlRoom from './pages/ControlRoom'
 import HospitalsPage from './pages/HospitalsPage'
+import HospitalRouting from './pages/HospitalRouting'
+import PreAlerts from './pages/PreAlerts'
+import DriverResponse from './pages/DriverResponse'
 import { AlertsPage, DeliveryPatrol, LiveTracking } from './pages/OperationsPages'
-import DriverDashboard from './pages/DriverDashboard'
 import './index.css'
 
 // Each Vite instance is intentionally isolated: the user app cannot render
@@ -20,11 +22,12 @@ const controlRoomRoutes = (
     <Route path="/" element={<Navigate to="/control-room" replace />} />
     <Route path="/control-room" element={<ControlRoom />} />
     <Route path="/delivery-patrol" element={<DeliveryPatrol />} />
+    <Route path="/driver-response" element={<DriverResponse />} />
     <Route path="/hospitals" element={<HospitalsPage />} />
+    <Route path="/hospital-routing" element={<HospitalRouting />} />
+    <Route path="/pre-alerts" element={<PreAlerts />} />
     <Route path="/live-tracking" element={<LiveTracking />} />
     <Route path="/alerts" element={<AlertsPage />} />
-    <Route path="/driver" element={<DriverDashboard />} />
-    <Route path="/driver/login" element={<DriverDashboard />} />
     <Route path="*" element={<Navigate to="/control-room" replace />} />
   </Routes>
 )
@@ -35,8 +38,6 @@ const userRoutes = (
     <Route path="/emergency" element={<AICallScreen />} />
     <Route path="/emergency/accessibility" element={<ReportEmergency />} />
     <Route path="/track/:caseId" element={<TrackCase />} />
-    <Route path="/driver" element={<DriverDashboard />} />
-    <Route path="/driver/login" element={<DriverDashboard />} />
     <Route path="*" element={<Navigate to="/" replace />} />
   </Routes>
 )

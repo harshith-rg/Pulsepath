@@ -34,15 +34,6 @@ export function registerOutboundCallHook(hook: OutboundCallHook) {
   outboundCallHook = hook
 }
 
-// Listeners notified after an offer is committed (used by the demo driver autopilot).
-type OfferListener = (offer: DispatchOffer) => void
-const offerListeners = new Set<OfferListener>()
-
-export function onDispatchOffered(listener: OfferListener): () => void {
-  offerListeners.add(listener)
-  return () => offerListeners.delete(listener)
-}
-
 /**
  * Initiates the dispatch process for a case or transitions to the next available candidate.
  */
@@ -224,6 +215,24 @@ export async function offerNext(caseCodeOrId: string): Promise<DispatchOffer | n
       etaMinutes: offerResult.etaMinutes,
     })
 
+    // Mirror dispatch lifecycle events to the Control Room for the response monitor.
+    emitToRoom('role:admin', 'dispatch:offered', {
+      attemptId: offerResult.attemptId,
+      caseId: offerResult.caseCode,
+      ambulanceId: offerResult.ambulanceId,
+      expiresAt: offerResult.expiresAt.toISOString(),
+      pickup: offerResult.pickup,
+      emergencyType: offerResult.emergencyType,
+      severity: offerResult.severity,
+      etaMinutes: offerResult.etaMinutes,
+    })
+    if (offerResult.attemptNo > 1) {
+      emitToRoom('role:admin', 'dispatch:reassigned', {
+        caseId: offerResult.caseCode,
+        newAmbulanceId: offerResult.ambulanceId,
+      })
+    }
+
     // Emit to admin control room
     emitToRoom('role:admin', 'case:status', {
       caseId: offerResult.caseCode,
@@ -243,14 +252,6 @@ export async function offerNext(caseCodeOrId: string): Promise<DispatchOffer | n
         )
       } catch (err) {
         logger.error({ err }, 'Outbound IVR hook failed')
-      }
-    }
-
-    for (const listener of offerListeners) {
-      try {
-        listener(offerResult)
-      } catch (err) {
-        logger.error({ err }, 'Dispatch offer listener failed')
       }
     }
   }

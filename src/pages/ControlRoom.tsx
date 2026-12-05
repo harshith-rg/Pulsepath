@@ -1,8 +1,5 @@
 import React, { useEffect, useMemo, useState, useRef } from 'react'
 import { Link, NavLink } from 'react-router-dom'
-import { MapContainer, TileLayer, Marker, Popup, Polyline, CircleMarker, useMap } from 'react-leaflet'
-import L from 'leaflet'
-import 'leaflet/dist/leaflet.css'
 import './control-room.css'
 import Logo from '../components/Logo'
 import ControlRoomAlertToast from '../components/ControlRoomAlertToast'
@@ -14,39 +11,19 @@ import {
   findRecommendedAmbulance,
   calculateDistanceKm,
 } from '../services/emergencyStore'
-import { api } from '../api/client'
+import { api, type HospitalRecommendationResult } from '../api/client'
 import { onSocketEvent, subscribeConnectionState } from '../realtime/socket'
 import { emergencyCaseToRecord } from '../services/caseAdapter'
-import hospitalDirectory from '../data/hospital_directory.json'
+import { bengaluruHospitals, hospitalCapacity } from '../data/bengaluru'
+import LiveTrafficMap from '../components/LiveTrafficMap'
+import DispatchRoutePanel from '../components/DispatchRoutePanel'
+import HospitalRecommendationPanel from '../components/HospitalRecommendationPanel'
+import { escapeHtml, type MapAction, type MapFocus, type MapMarker, type MapRoute } from '../components/map/mapTypes'
+import { computeDispatchRoutes, getCachedDispatchRoute, pointAlongPath } from '../services/dispatchRouting'
+import { chooseNearestAmbulance } from '../services/autoDispatch'
+import { realTrafficConfigured } from '../services/trafficRoute'
 import bengaluruAmbulances from '../data/bengaluru_ambulances_demo.json'
 
-// Custom Leaflet Icons
-const emergencyMarkerIcon = (severity: string) =>
-  L.divIcon({
-    className: `aidflow-emergency-marker ${severity.toLowerCase()}`,
-    html: `<span>${severity === 'Critical' ? '🚨' : severity === 'High' ? '⚠️' : '📍'}</span>`,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-    popupAnchor: [0, -18],
-  })
-
-const ambulanceMarkerIcon = (status: string) =>
-  L.divIcon({
-    className: `aidflow-ambulance-marker green ${status === 'Available' ? 'available' : 'busy'}`,
-    html: '<span>🚑</span>',
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-    popupAnchor: [0, -18],
-  })
-
-const hospitalCanvasRenderer = L.canvas({ padding: 0.5 })
-
-type HospitalPin = { id: string; name: string; lat: number; lng: number; address: string; source: string }
-const hospitalDirectoryRows = hospitalDirectory as Array<{ id: string; name: string; lat: number; lng: number; address?: string; district?: string; state?: string; phone?: string; beds?: number | null; icuBeds?: number | null; specialties?: string }>
-const hospitalById = new Map(hospitalDirectoryRows.map(h => [h.id, h]))
-const directoryHospitalPins: HospitalPin[] = hospitalDirectoryRows
-  .filter(h => Number.isFinite(h.lat) && Number.isFinite(h.lng) && h.lat !== 0 && h.lng !== 0)
-  .map(h => ({ id: h.id, name: String(h.name || 'Hospital').replace(/\s*\n\s*/g, ' ').trim(), lat: h.lat, lng: h.lng, address: h.address || [h.district, h.state].filter(Boolean).join(', '), source: 'Supplied hospital directory' }))
 const syntheticFleet: AmbulanceUnit[] = (bengaluruAmbulances as Array<{id:string;label?:string;vehicleNumber?:string;driver?:string;driverPhone?:string;lat:number;lng:number;status?:string;type?:string;zone?:string}>).map(a => ({
   id: a.id, label: a.label || a.id, vehicleNumber: a.vehicleNumber || 'DEMO',
   driver: a.driver || 'Synthetic demo driver', driverPhone: a.driverPhone || 'DEMO',
@@ -54,22 +31,13 @@ const syntheticFleet: AmbulanceUnit[] = (bengaluruAmbulances as Array<{id:string
   status: a.status === 'Available' ? 'Available' : a.status === 'Offline' ? 'Offline' : 'On assignment',
   lat: a.lat, lng: a.lng, zone: a.zone || 'Bengaluru demo zone',
 }))
-function MapCenterController({ center }: { center: [number, number] }) {
-  const map = useMap()
-  useEffect(() => {
-    map.setView(center, map.getZoom())
-  }, [center, map])
-  return null
-}
-
-// The shell is shared with the public User website (case tracking). Staff
-// navigation only exists in the Control Room build, so hide it elsewhere.
-const isControlRoomBuild = import.meta.env.VITE_APP_ROLE === 'control-room'
-
 const navLinks = [
   ['/control-room', '▦', 'Control Room'],
   ['/delivery-patrol', '🚑', 'Delivery Patrol'],
+  ['/driver-response', '↔', 'Driver Response'],
   ['/hospitals', '✚', 'Hospitals'],
+  ['/hospital-routing', '⇄', 'Hospital Routing'],
+  ['/pre-alerts', '⌁', 'Pre-alert'],
   ['/live-tracking', '⌖', 'Live Tracking'],
   ['/alerts', '♧', 'Alerts'],
 ]
@@ -78,10 +46,13 @@ export function ControlShell({
   children,
   title = 'Control Room',
   subtitle = 'Emergency Operations Command & Live Ambulance Dispatch',
+  showNav = true,
 }: {
   children: React.ReactNode
   title?: string
   subtitle?: string
+  /** Set to false to hide the Control Room / Delivery Patrol / Hospitals / Pre-alert / Live Tracking / Alerts links. */
+  showNav?: boolean
 }) {
   const [connectionState, setConnectionState] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected')
   const [clock, setClock] = useState(new Date())
@@ -101,9 +72,8 @@ export function ControlShell({
             AidFlow<small>EMERGENCY NETWORK</small>
           </span>
         </Link>
-        {isControlRoomBuild ? (<>
-        <div className="cr-side-label">OPERATIONS WORKSPACE</div>
-        <nav aria-label="Operations Navigation">
+        {showNav && <div className="cr-side-label">OPERATIONS WORKSPACE</div>}
+        {showNav && <nav aria-label="Operations Navigation">
           {navLinks.map(([to, icon, label]) => (
             <NavLink
               key={to}
@@ -117,18 +87,9 @@ export function ControlShell({
               {to === '/alerts' && unreadAlerts > 0 && <span className="cr-unread-badge" aria-label={`${unreadAlerts} unread alerts`}>{unreadAlerts}</span>}
             </NavLink>
           ))}
-        </nav>
-        </>) : (
-          <>
-            <div className="cr-side-label">YOUR EMERGENCY</div>
-            <nav aria-label="Navigation">
-              <Link to="/" className="cr-nav"><span className="cr-nav-icon">←</span>Back to AidFlow</Link>
-              <Link to="/emergency" className="cr-nav"><span className="cr-nav-icon">☎</span>New AI call</Link>
-            </nav>
-          </>
-        )}
+        </nav>}
         <div className="cr-side-bottom">
-          <span className="cr-live-dot" /> {isControlRoomBuild ? 'Live Control Room Feed' : 'Live case tracking'}
+          <span className="cr-live-dot" /> Live Control Room Feed
           <small>College Demonstration Project · Simulated Dispatch & GPS</small>
         </div>
       </aside>
@@ -137,7 +98,7 @@ export function ControlShell({
         <div className="cr-content">
           <div className="cr-page-heading">
             <div>
-              <div className="cr-eyebrow">{isControlRoomBuild ? 'AIDFLOW EMERGENCY COMMAND CENTER' : 'AIDFLOW · LIVE CASE TRACKING'}</div>
+              <div className="cr-eyebrow">AIDFLOW EMERGENCY COMMAND CENTER</div>
               <h1>{title}</h1>
               <p>{subtitle}</p>
             </div>
@@ -162,17 +123,46 @@ export default function ControlRoom() {
   const [fleet, setFleet] = useState<AmbulanceUnit[]>([])
   const [filter, setFilter] = useState<string>('All')
   const [searchQuery, setSearchQuery] = useState('')
-  const [mapCenter, setMapCenter] = useState<[number, number]>([22.5, 79])
+  const [mapFocus, setMapFocus] = useState<MapFocus | null>(null)
+  const [routeTick, setRouteTick] = useState(0)
+  const [previewUnitId, setPreviewUnitId] = useState<string | null>(null)
   const backendSeenIds = useRef<Set<string>>(new Set())
 
   // Modals & Drawers state
   const [selectedEmergency, setSelectedEmergency] = useState<EmergencyRecord | null>(null)
   const [assigningEmergency, setAssigningEmergency] = useState<EmergencyRecord | null>(null)
+  const [recommendedHospitalRoute, setRecommendedHospitalRoute] = useState<{ caseId: string; rec: HospitalRecommendationResult } | null>(null)
 
   // Simulation timer for animated ambulance movement demo
   const [simulatingCaseId, setSimulatingCaseId] = useState<string | null>(null)
   const [simProgress, setSimProgress] = useState<number>(0)
   const simIntervalRef = useRef<number | null>(null)
+
+  // A backend refresh must not wipe an ambulance that was assigned here (store is the source for it)
+  const withLocal = (r: EmergencyRecord): EmergencyRecord => {
+    const l = emergencyStore.getEmergencies().find((e) => e.id === r.id)
+    if (!l?.assignedAmbulance || r.assignedAmbulance) return r
+    return {
+      ...r,
+      assignedAmbulance: l.assignedAmbulance,
+      status: r.status === 'NEW' || r.status === 'ACKNOWLEDGED' ? l.status : r.status,
+      etaMinutes: l.etaMinutes ?? r.etaMinutes,
+      history: l.history.length > r.history.length ? l.history : r.history,
+    }
+  }
+
+  // ---- automatic nearest-ambulance assignment (Dijkstra) ----
+  const [autoAssign, setAutoAssign] = useState<boolean>(() => {
+    try { return localStorage.getItem('aidflow.autoAssign') !== 'off' } catch { return true }
+  })
+  const [autoNote, setAutoNote] = useState('')
+  const [autoTick, setAutoTick] = useState(0)
+  const autoTried = useRef<Set<string>>(new Set())
+  const autoBusy = useRef(false)
+  const toggleAutoAssign = (on: boolean) => {
+    setAutoAssign(on)
+    try { localStorage.setItem('aidflow.autoAssign', on ? 'on' : 'off') } catch { /* ignore */ }
+  }
 
   // Sync state with emergencyStore
   const loadState = () => {
@@ -192,7 +182,7 @@ export default function ControlRoom() {
     api.listControlRoomCases().then((backendCases) => {
       const records = backendCases.map(emergencyCaseToRecord)
       backendSeenIds.current = new Set(records.map((record) => record.id))
-      setEmergencies(records)
+      setEmergencies(records.map(withLocal))
     }).catch((e) => console.debug('Backend fetch in ControlRoom:', e))
 
     // Socket events are the fast path. Polling is a recovery path for a temporarily
@@ -206,7 +196,7 @@ export default function ControlRoom() {
             emergencyStore.ingestBackendEmergency(record)
           }
         }
-        setEmergencies(records)
+        setEmergencies(records.map(withLocal))
       }).catch((e) => console.debug('Control Room recovery refresh:', e))
     }, 7000)
 
@@ -215,7 +205,7 @@ export default function ControlRoom() {
       const rec = emergencyCaseToRecord(data.emergency)
       backendSeenIds.current.add(rec.id)
       emergencyStore.ingestBackendEmergency(rec)
-      setEmergencies((prev) => [rec, ...prev.filter((p) => p.id !== rec.id)])
+      setEmergencies((prev) => [withLocal(rec), ...prev.filter((p) => p.id !== rec.id)])
     }, null)
 
     const unsubAlert = onSocketEvent('alert:new', (alert) => {
@@ -224,7 +214,7 @@ export default function ControlRoom() {
           const rec = emergencyCaseToRecord(c)
           backendSeenIds.current.add(rec.id)
           emergencyStore.ingestBackendEmergency(rec)
-          setEmergencies((prev) => [rec, ...prev.filter((p) => p.id !== rec.id)])
+          setEmergencies((prev) => [withLocal(rec), ...prev.filter((p) => p.id !== rec.id)])
         }).catch((e) => console.debug('Could not hydrate alert case:', e))
       }
     }, null)
@@ -234,7 +224,7 @@ export default function ControlRoom() {
         api.listControlRoomCases().then((items) => {
           const records = items.map(emergencyCaseToRecord)
           backendSeenIds.current = new Set(records.map((record) => record.id))
-          setEmergencies(records)
+          setEmergencies(records.map(withLocal))
         }).catch((e) => console.debug('Reconnect refresh failed:', e))
       }
     })
@@ -242,7 +232,7 @@ export default function ControlRoom() {
     const unsubStatus = onSocketEvent('case:status', (data) => {
       api.getControlRoomCase(data.caseId).then((c) => {
         const rec = emergencyCaseToRecord(c)
-        setEmergencies((prev) => [rec, ...prev.filter((p) => p.id !== rec.id)])
+        setEmergencies((prev) => [withLocal(rec), ...prev.filter((p) => p.id !== rec.id)])
       }).catch((e) => console.debug(e))
     }, null)
 
@@ -256,6 +246,53 @@ export default function ControlRoom() {
     }
   }, [])
 
+  // New emergency with no ambulance -> Dijkstra picks the nearest available unit and assigns it.
+  useEffect(() => {
+    if (!autoAssign || autoBusy.current || fleet.length === 0) return
+    const next = emergencies.find((e) =>
+      (e.status === 'NEW' || e.status === 'ACKNOWLEDGED') && !e.assignedAmbulance &&
+      !autoTried.current.has(e.id) && Number.isFinite(e.location?.lat) && Number.isFinite(e.location?.lng))
+    if (!next) return
+    autoBusy.current = true
+    autoTried.current.add(next.id)
+    setAutoNote(`Finding the nearest ambulance for ${next.id}…`)
+    chooseNearestAmbulance(next.location, fleet)
+      .then((choice) => {
+        if (!choice) { setAutoNote(`No available ambulance within 40 km of ${next.id}. Assign one manually.`); return }
+        const unit = fleet.find((u) => u.id === choice.ambulanceId)
+        if (!emergencyStore.getEmergencies().some((item) => item.id === next.id)) {
+          emergencyStore.saveEmergencies([next, ...emergencyStore.getEmergencies()])
+        }
+        const assignedRecord = emergencyStore.assignAmbulanceToEmergency(next.id, choice.ambulanceId, unit)
+        if (assignedRecord?.hospital) {
+          void api.createHospitalPreAlert({
+            caseCode: assignedRecord.id,
+            emergencyType: assignedRecord.typeId,
+            severity: assignedRecord.severity,
+            patientName: assignedRecord.patient.name || assignedRecord.caller.name,
+            patientPhone: assignedRecord.patient.phone || assignedRecord.caller.phone,
+            description: assignedRecord.medicalNotes || assignedRecord.symptoms.join(', '),
+            pickupAddress: assignedRecord.location.address,
+            pickupLat: assignedRecord.location.lat,
+            pickupLng: assignedRecord.location.lng,
+            ambulanceLabel: assignedRecord.assignedAmbulance?.label || unit?.label || choice.ambulanceId,
+            ambulanceVehicleNumber: assignedRecord.assignedAmbulance?.vehicleNumber || unit?.vehicleNumber,
+            ambulanceId: choice.ambulanceId,
+            hospitalName: assignedRecord.hospital.name,
+            hospitalAddress: assignedRecord.hospital.address,
+            hospitalPhone: assignedRecord.hospital.phone,
+            etaMinutes: assignedRecord.etaMinutes || choice.etaMin,
+          }).catch((err) => console.error('Could not send hospital pre-alert:', err))
+        }
+        loadState()
+        setAutoNote(`${next.id}: ${unit?.label || choice.ambulanceId} auto-assigned · ~${choice.etaMin} min away (${choice.method === 'dijkstra' ? `Dijkstra, ${choice.considered} units compared` : 'straight-line fallback, road data unavailable'})`)
+      })
+      .catch(() => setAutoNote(`Automatic assignment failed for ${next.id}. Assign one manually.`))
+      .finally(() => { autoBusy.current = false; setAutoTick((n) => n + 1) })
+    // loadState is stable enough for this one-shot trigger
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emergencies, fleet, autoAssign, autoTick])
+
   // Top KPIs
   const counts = useMemo(() => {
     const total = emergencies.length
@@ -263,7 +300,7 @@ export default function ControlRoom() {
     const critical = emergencies.filter((e) => e.severity === 'Critical' && e.status !== 'COMPLETED').length
     const ambAvailable = fleet.filter((a) => a.status === 'Available').length
     const ambAssigned = fleet.filter((a) => a.status === 'On assignment').length
-    const hospitalsCount = (hospitalDirectory as unknown[]).length
+    const hospitalsCount = bengaluruHospitals.length
     return { total, pending, critical, ambAvailable, ambAssigned, hospitalsCount }
   }, [emergencies, fleet])
 
@@ -291,7 +328,7 @@ export default function ControlRoom() {
 
   // Quick Action: Focus map on emergency
   const handleFocusOnMap = (record: EmergencyRecord) => {
-    setMapCenter([record.location.lat, record.location.lng])
+    setMapFocus({ lat: record.location.lat, lng: record.location.lng, zoom: 16, nonce: Date.now() })
     const mapElement = document.getElementById('control-room-map')
     if (mapElement) {
       mapElement.scrollIntoView({ behavior: 'smooth' })
@@ -300,11 +337,39 @@ export default function ControlRoom() {
 
   // Quick Action: Assign Ambulance
   const handleOpenAssignModal = (record: EmergencyRecord) => {
+    setPreviewUnitId(null)
     setAssigningEmergency(record)
   }
 
   const handleConfirmAssignment = (emergencyId: string, ambulanceId: string) => {
-    emergencyStore.assignAmbulanceToEmergency(emergencyId, ambulanceId)
+    if (!emergencyStore.getEmergencies().some((item) => item.id === emergencyId)) {
+      const backendRecord = emergencies.find((item) => item.id === emergencyId)
+      if (backendRecord) emergencyStore.saveEmergencies([backendRecord, ...emergencyStore.getEmergencies()])
+    }
+    const assignedRecord = emergencyStore.assignAmbulanceToEmergency(emergencyId, ambulanceId, fleet.find((u) => u.id === ambulanceId))
+    const matchedRec = recommendedHospitalRoute?.caseId === emergencyId ? recommendedHospitalRoute.rec : null
+    const targetHospitalName = matchedRec?.recommended.name || assignedRecord?.hospital?.name
+    if (assignedRecord && targetHospitalName) {
+      void api.createHospitalPreAlert({
+        caseCode: assignedRecord.id,
+        emergencyType: assignedRecord.typeId,
+        severity: assignedRecord.severity,
+        patientName: assignedRecord.patient.name || assignedRecord.caller.name,
+        patientPhone: assignedRecord.patient.phone || assignedRecord.caller.phone,
+        description: assignedRecord.medicalNotes || assignedRecord.symptoms.join(', '),
+        pickupAddress: assignedRecord.location.address,
+        pickupLat: assignedRecord.location.lat,
+        pickupLng: assignedRecord.location.lng,
+        ambulanceLabel: assignedRecord.assignedAmbulance?.label || ambulanceId,
+        ambulanceVehicleNumber: assignedRecord.assignedAmbulance?.vehicleNumber,
+        ambulanceId,
+        hospitalName: targetHospitalName,
+        hospitalAddress: assignedRecord.hospital?.address,
+        hospitalPhone: assignedRecord.hospital?.phone,
+        etaMinutes: matchedRec ? Math.round(matchedRec.recommended.etaMin) : (assignedRecord.etaMinutes || 0),
+      }).catch((err) => console.error('Could not send hospital pre-alert:', err))
+    }
+    setPreviewUnitId(null)
     setAssigningEmergency(null)
     loadState()
   }
@@ -344,6 +409,130 @@ export default function ControlRoom() {
     if (simIntervalRef.current) clearInterval(simIntervalRef.current)
     setSimulatingCaseId(null)
     setSimProgress(0)
+  }
+
+  // ---- Bengaluru satellite map data -------------------------------------------------
+  const activeAssigned = useMemo(
+    () => emergencies.filter((e) => e.assignedAmbulance && e.status !== 'COMPLETED' && e.status !== 'CANCELLED'),
+    [emergencies],
+  )
+
+  // live traffic (Google / TomTom) is re-fetched every 2 minutes for the active routes
+  const [trafficTick, setTrafficTick] = useState(0)
+  useEffect(() => {
+    if (!realTrafficConfigured()) return
+    const timer = window.setInterval(() => setTrafficTick((n) => n + 1), 120_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  // Compute the road route for every active assigned case (Dijkstra + live traffic; cached, max 8 at once)
+  useEffect(() => {
+    let alive = true
+    const ctrl = new AbortController()
+    ;(async () => {
+      for (const e of activeAssigned.slice(0, 8)) {
+        const amb = e.assignedAmbulance!
+        if (getCachedDispatchRoute(amb, e.location)) continue
+        try {
+          await computeDispatchRoutes(amb, e.location, ctrl.signal)
+          if (alive) setRouteTick((n) => n + 1)
+        } catch { /* keep the map free of misleading straight-line route overlays */ }
+      }
+    })()
+    return () => { alive = false; ctrl.abort() }
+  }, [activeAssigned, trafficTick])
+
+  const hospitalMarkers = useMemo<MapMarker[]>(
+    () => bengaluruHospitals.map((h) => {
+      const cap = hospitalCapacity(h)
+      return {
+        id: `hospital-${h.id}`, kind: 'hospital' as const, lat: h.lat, lng: h.lng, title: h.name,
+        html: `<div class="map-popup-card map-directory-popup"><span class="popup-hosp-tag">✚ HOSPITAL</span><strong>${escapeHtml(h.name)}</strong><p>${escapeHtml(h.address || [h.district, h.state].filter(Boolean).join(', ') || 'Address not listed')}</p><div class="map-popup-facts"><span><b>Phone</b>${escapeHtml(h.phone || 'Not listed')}</span><span><b>Beds (demo)</b>${cap.beds}</span><span><b>ICU beds (demo)</b>${cap.icu}</span><span><b>Emergency</b>${escapeHtml(h.emergencyServices || 'Not listed')}</span></div><p><a href="https://www.google.com/maps/dir/?api=1&destination=${h.lat},${h.lng}" target="_blank" rel="noreferrer">Get directions ↗</a></p></div>`,
+      }
+    }),
+    [],
+  )
+
+  const incidentMarkers = useMemo<MapMarker[]>(
+    () => emergencies.map((emg) => ({
+      id: `incident-${emg.id}`, kind: 'incident' as const, lat: emg.location.lat, lng: emg.location.lng,
+      severity: emg.severity, title: `${emg.id} · ${emg.typeLabel}`,
+      html: `<div class="map-popup-card"><span class="popup-sev ${escapeHtml(emg.severity.toLowerCase())}">${escapeHtml(emg.severity.toUpperCase())}</span><strong>${escapeHtml(emg.id)} · ${escapeHtml(emg.typeLabel)}</strong><p>📍 ${escapeHtml(emg.location.address)}</p><p>👤 Patient: ${escapeHtml(emg.patient.name)}</p><p>Status: <b>${escapeHtml(emg.status)}</b></p>${emg.assignedAmbulance ? `<p class="popup-amb">🚑 Assigned: ${escapeHtml(emg.assignedAmbulance.label)}</p>` : ''}<button type="button" class="popup-btn" data-action="view-incident" data-id="${escapeHtml(emg.id)}">View Incident Details</button></div>`,
+    })),
+    [emergencies],
+  )
+
+  const ambulanceMarkers = useMemo<MapMarker[]>(
+    () => fleet.map((amb) => {
+      let curLat = amb.lat
+      let curLng = amb.lng
+      const activeSimEmg = emergencies.find((e) => e.assignedAmbulance?.id === amb.id && e.id === simulatingCaseId)
+      if (activeSimEmg && simProgress > 0) {
+        const cached = getCachedDispatchRoute(amb, activeSimEmg.location)
+        if (cached) {
+          ;[curLat, curLng] = pointAlongPath(cached.fastest.points, simProgress / 100)
+        } else {
+          const ratio = simProgress / 100
+          curLat = amb.lat + (activeSimEmg.location.lat - amb.lat) * ratio
+          curLng = amb.lng + (activeSimEmg.location.lng - amb.lng) * ratio
+        }
+      }
+      const onRoute = activeAssigned.some((e) => e.assignedAmbulance?.id === amb.id)
+      return {
+        id: `ambulance-${amb.id}`, kind: (onRoute ? 'ambulance-route' : 'ambulance') as 'ambulance' | 'ambulance-route', lat: curLat, lng: curLng, status: amb.status, title: amb.label,
+        html: `<div class="map-popup-card map-directory-popup"><span class="popup-hosp-tag">🚑 AMBULANCE UNIT</span><strong>${escapeHtml(amb.label)}</strong><div class="map-popup-facts"><span><b>Vehicle</b>${escapeHtml(amb.vehicleNumber)}</span><span><b>Driver</b>${escapeHtml(amb.driver)}</span><span><b>Contact</b>${escapeHtml(amb.driverPhone || 'Not listed')}</span><span><b>Unit type</b>${escapeHtml(amb.type)}</span><span><b>Status</b>${escapeHtml(amb.status)}</span><span><b>Zone</b>${escapeHtml(amb.zone || 'Not listed')}</span><span><b>Coordinates</b>${curLat.toFixed(5)}, ${curLng.toFixed(5)}</span></div>${activeSimEmg ? `<p class="popup-sim-note">⚡ Simulated movement: ${simProgress}% en route</p>` : ''}</div>`,
+      }
+    }),
+    [fleet, emergencies, simulatingCaseId, simProgress, activeAssigned],
+  )
+
+  // travel-time bubble ("7 min") on the middle of every active route
+  const etaMarkers = useMemo<MapMarker[]>(
+    () => activeAssigned.flatMap((e) => {
+      const cached = getCachedDispatchRoute(e.assignedAmbulance!, e.location)
+      if (!cached) return []
+      const [lat, lng] = pointAlongPath(cached.fastest.points, 0.5)
+      return [{ id: `eta-${e.id}`, kind: 'eta' as const, lat, lng, title: `${cached.fastest.etaMin} min` }]
+    }),
+    // routeTick changes whenever a route lands in the cache
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeAssigned, routeTick],
+  )
+
+  const mapMarkers = useMemo(
+    () => [...hospitalMarkers, ...ambulanceMarkers, ...incidentMarkers, ...etaMarkers],
+    [hospitalMarkers, ambulanceMarkers, incidentMarkers, etaMarkers],
+  )
+
+  // Draw only verified road geometry; omit a route until Dijkstra/provider geometry is ready
+  const mapRoutes = useMemo<MapRoute[]>(
+    () => {
+      const routes: MapRoute[] = activeAssigned.map((e) => {
+        const amb = e.assignedAmbulance!
+        const cached = getCachedDispatchRoute(amb, e.location)
+        if (cached) return { id: `route-${e.id}`, kind: 'fastest' as const, points: cached.fastest.points, segments: cached.fastest.segments }
+        return null
+      }).filter((r): r is Exclude<typeof r, null> => r !== null)
+
+      if (recommendedHospitalRoute?.rec.route.polyline.length) {
+        routes.push({
+          id: `hospital-route-${recommendedHospitalRoute.caseId}`,
+          kind: 'shortest',
+          points: recommendedHospitalRoute.rec.route.polyline,
+        })
+      }
+      return routes
+    },
+    // routeTick changes whenever a new Dijkstra route lands in the cache
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeAssigned, routeTick, recommendedHospitalRoute],
+  )
+
+  const handleMapAction = (a: MapAction) => {
+    if (a.action === 'view-incident') {
+      const target = emergencies.find((e) => e.id === a.id)
+      if (target) setSelectedEmergency(target)
+    }
   }
 
   // Demo generator: quickly create an incoming emergency
@@ -420,10 +609,19 @@ export default function ControlRoom() {
           <div className="metric-content">
             <span>Hospital Directory</span>
             <strong>{counts.hospitalsCount}</strong>
-            <small>Mapped facilities in database</small>
+            <small>Bengaluru hospitals on the map</small>
           </div>
         </div>
       </section>
+
+      <div className="auto-assign-bar" role="group" aria-label="Automatic ambulance assignment">
+        <label>
+          <input type="checkbox" checked={autoAssign} onChange={(e) => toggleAutoAssign(e.target.checked)} />
+          Auto-assign nearest ambulance (Dijkstra)
+        </label>
+        <small>New emergencies get the available unit with the shortest road travel time.</small>
+        {autoNote && <span className="auto-assign-last" aria-live="polite">{autoNote}</span>}
+      </div>
 
       {/* Live Map Panel with Patient Pins, Ambulance Fleet, and Route Lines */}
       <section className="cr-panel control-map-panel" id="control-room-map">
@@ -431,7 +629,7 @@ export default function ControlRoom() {
           <div>
             <h2>Live Emergency Incident &amp; Ambulance Fleet Map</h2>
             <p>
-              India-wide satellite map showing every hospital directory record, all 300 demo ambulance units, and reported incidents.
+              Bengaluru satellite map with {realTrafficConfigured() ? 'live' : 'estimated demo'} traffic on the roads (green / yellow / red): Bengaluru hospitals (red pins), the 300 demo ambulance units, reported incidents, and the Dijkstra dispatch route for each assigned ambulance.
             </p>
           </div>
           <div className="map-badge-group">
@@ -441,147 +639,36 @@ export default function ControlRoom() {
           </div>
         </div>
 
-        <div className="aidflow-map-wrap" style={{ height: '420px' }}>
-          <MapContainer
-            center={[22.5, 79]}
-            zoom={4}
-            scrollWheelZoom={true}
-            className="aidflow-map"
-          >
-            <TileLayer
-              attribution='Imagery &copy; Esri, Maxar, Earthstar Geographics'
-              url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
-            />
-            <MapCenterController center={mapCenter} />
-
-            {/* Emergency Incident Markers */}
-            {emergencies.map((emg) => (
-              <Marker
-                key={emg.id}
-                position={[emg.location.lat, emg.location.lng]}
-                icon={emergencyMarkerIcon(emg.severity)}
-              >
-                <Popup>
-                  <div className="map-popup-card">
-                    <span className={`popup-sev ${emg.severity.toLowerCase()}`}>
-                      {emg.severity.toUpperCase()}
-                    </span>
-                    <strong>{emg.id} · {emg.typeLabel}</strong>
-                    <p>📍 {emg.location.address}</p>
-                    <p>👤 Patient: {emg.patient.name}</p>
-                    <p>Status: <b>{emg.status}</b></p>
-                    {emg.assignedAmbulance && (
-                      <p className="popup-amb">🚑 Assigned: {emg.assignedAmbulance.label}</p>
-                    )}
-                    <button
-                      type="button"
-                      className="popup-btn"
-                      onClick={() => setSelectedEmergency(emg)}
-                    >
-                      View Incident Details
-                    </button>
-                  </div>
-                </Popup>
-              </Marker>
-            ))}
-
-            {/* Fleet Ambulance Markers */}
-            {fleet.map((amb) => {
-              // If simulating movement towards an emergency, interpolate coords
-              let curLat = amb.lat
-              let curLng = amb.lng
-              const activeSimEmg = emergencies.find(
-                (e) => e.assignedAmbulance?.id === amb.id && e.id === simulatingCaseId
-              )
-              if (activeSimEmg && simProgress > 0) {
-                const ratio = simProgress / 100
-                curLat = amb.lat + (activeSimEmg.location.lat - amb.lat) * ratio
-                curLng = amb.lng + (activeSimEmg.location.lng - amb.lng) * ratio
-              }
-
-              return (
-                <Marker
-                  key={amb.id}
-                  position={[curLat, curLng]}
-                  icon={ambulanceMarkerIcon(amb.status)}
-                >
-                  <Popup>
-                    <div className="map-popup-card map-directory-popup">
-                      <span className="popup-hosp-tag">🚑 AMBULANCE UNIT</span><strong>{amb.label}</strong>
-                      <div className="map-popup-facts"><span><b>Vehicle</b>{amb.vehicleNumber}</span><span><b>Driver</b>{amb.driver}</span><span><b>Contact</b>{amb.driverPhone || 'Not listed'}</span><span><b>Unit type</b>{amb.type}</span><span><b>Status</b>{amb.status}</span><span><b>Zone</b>{amb.zone || 'Not listed'}</span><span><b>Coordinates</b>{curLat.toFixed(5)}, {curLng.toFixed(5)}</span></div>
-                      {activeSimEmg && (
-                        <p className="popup-sim-note">
-                          ⚡ Simulated Movement: {simProgress}% en-route
-                        </p>
-                      )}
-                    </div>
-                  </Popup>
-                </Marker>
-              )
-            })}
-
-            {/* Route Polyline connecting assigned ambulances to their patient or hospital */}
-            {emergencies
-              .filter((e) => e.assignedAmbulance && e.status !== 'COMPLETED' && e.status !== 'CANCELLED')
-              .map((e) => {
-                const rawSt = e.rawStatus
-                let positions: [number, number][] | null = null
-
-                if (rawSt === 'heading_to_hospital') {
-                  // Route B: From patient pickup scene to receiving hospital
-                  positions = e.routeB?.polyline && e.routeB.polyline.length >= 2 ? e.routeB.polyline : null
-                } else if (rawSt === 'assigned' || rawSt === 'en_route') {
-                  // Route A: From ambulance origin to patient pickup scene
-                  positions = e.routeA?.polyline && e.routeA.polyline.length >= 2 ? e.routeA.polyline : (e.routePolyline && e.routePolyline.length >= 2 ? e.routePolyline : null)
-                } else if (rawSt === 'reached_patient' || rawSt === 'handed_over') {
-                  // Arrived on scene or patient handed over: navigation is dormant
-                  positions = null
-                } else {
-                  // Fallback for legacy state before rawStatus hydration
-                  positions = e.routePolyline && e.routePolyline.length >= 2 ? e.routePolyline : null
-                }
-
-                if (!positions || positions.length < 2) return null
-
-                return (
-                  <Polyline
-                    key={`route-${e.id}`}
-                    positions={positions}
-                    pathOptions={{
-                      color: rawSt === 'heading_to_hospital' ? '#10b981' : e.severity === 'Critical' ? '#e11d2e' : '#38bdf8',
-                      weight: 4,
-                    }}
-                  />
-                )
-              })}
-
-            {/* Every geocoded hospital record from the supplied national hospital directory */}
-            {directoryHospitalPins.map((h) => {
-              const row = hospitalById.get(h.id)
-              return <CircleMarker key={`directory-hospital-${h.id}`} center={[h.lat,h.lng]} radius={5} renderer={hospitalCanvasRenderer} pathOptions={{color:'#082f49',weight:2,fillColor:'#45d6c5',fillOpacity:.95}}>
-                <Popup><div className="map-popup-card map-directory-popup"><span className="popup-hosp-tag">✚ HOSPITAL DIRECTORY</span><strong>{h.name}</strong><p>{h.address || 'Address not listed'}</p><div className="map-popup-facts"><span><b>District</b>{row?.district || 'Not listed'}</span><span><b>State</b>{row?.state || 'Not listed'}</span><span><b>Phone</b>{row?.phone || 'Not listed'}</span><span><b>Beds</b>{row?.beds ?? 'Not reported'}</span><span><b>ICU beds</b>{row?.icuBeds ?? 'Not reported'}</span><span><b>Specialties</b>{row?.specialties || 'Not listed'}</span></div><p><a href={`https://www.google.com/maps/dir/?api=1&destination=${h.lat},${h.lng}`} target="_blank" rel="noreferrer">Get directions ↗</a></p></div></Popup>
-              </CircleMarker>
-            })}
-          </MapContainer>
-        </div>
+        <LiveTrafficMap
+          markers={mapMarkers}
+          routes={mapRoutes}
+          focus={mapFocus}
+          height={520}
+          // The estimated traffic road overlay is enabled from zoom 12.
+          // Start closer so the road-colour layer is visible immediately.
+          zoom={13}
+          mapType="hybrid"
+          onAction={handleMapAction}
+          className="control-room-live-map"
+        />
 
         <div className="hospital-map-legend">
           <span>
-            <i className="legend-hospital">✚</i> Hospital Facility
+            <i className="legend-hospital-pin">✚</i> Hospital (pin)
           </span>
           <span>
             <i className="legend-ambulance">🚑</i> Ambulance Unit
           </span>
           <span>
-            <i style={{ background: '#e11d2e', color: '#fff' }}>🚨</i> Critical Incident
+            <i style={{ background: '#e11d2e', color: '#fff' }}>!</i> Incident
           </span>
           <span>
-            <i style={{ background: '#f59e0b', color: '#fff' }}>⚠️</i> High / Moderate Incident
+            <i className="legend-start" /> Start / destination (blue)
           </span>
           <span>
-            <span style={{ borderBottom: '2px dashed #38bdf8', width: '22px', display: 'inline-block' }} /> Dispatch Route
+            <span className="legend-route-line" /> Dijkstra fastest route
           </span>
-          <small>{directoryHospitalPins.length.toLocaleString('en-IN')} hospitals · {fleet.length} ambulances · directory/demo coordinates</small>
+          <small>{bengaluruHospitals.length.toLocaleString('en-IN')} Bengaluru hospitals · {fleet.length} ambulances · demo coordinates</small>
         </div>
       </section>
 
@@ -829,8 +916,8 @@ export default function ControlRoom() {
                     <div>
                       <strong>RECOMMENDED DISPATCH UNIT: {rec.label}</strong>
                       <p>
-                        Selected for {rec.type} capability and closest proximity ({dist.toFixed(1)} km, Est. ETA ~
-                        {Math.max(2, Math.round((dist / 35) * 60))} min).
+                        Selected for {rec.type} capability and closest proximity ({dist.toFixed(1)} km straight-line).
+                        The road route below is computed with Dijkstra.
                       </p>
                     </div>
                     <button
@@ -843,6 +930,30 @@ export default function ControlRoom() {
                   </div>
                 )
               })()}
+
+              {(() => {
+                const rec = findRecommendedAmbulance(fleet, assigningEmergency.location.lat, assigningEmergency.location.lng, assigningEmergency.severity)
+                const unit = fleet.find((u) => u.id === previewUnitId) || rec
+                if (!unit) return null
+                return (
+                  <div className="assign-route-preview">
+                    <h4>Route preview · {unit.label} → {assigningEmergency.id}</h4>
+                    <DispatchRoutePanel
+                      ambulance={{ lat: unit.lat, lng: unit.lng, label: unit.label, detail: `${unit.vehicleNumber} · ${unit.type}` }}
+                      incident={{ lat: assigningEmergency.location.lat, lng: assigningEmergency.location.lng, label: `${assigningEmergency.id} · ${assigningEmergency.typeLabel}`, detail: assigningEmergency.location.address }}
+                      height={300}
+                    />
+                  </div>
+                )
+              })()}
+
+              <HospitalRecommendationPanel
+                caseId={assigningEmergency.id}
+                pickup={{ lat: assigningEmergency.location.lat, lng: assigningEmergency.location.lng }}
+                emergencyType={assigningEmergency.typeId}
+                severity={assigningEmergency.severity}
+                onRecommendationReady={(rec) => setRecommendedHospitalRoute({ caseId: assigningEmergency.id, rec })}
+              />
 
               <h4>Available Fleet Units</h4>
               <div className="fleet-list">
@@ -873,6 +984,13 @@ export default function ControlRoom() {
                           <span className="fleet-dist-tag">📍 {dist.toFixed(1)} km (~{eta} min)</span>
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        className="fleet-preview-action"
+                        onClick={() => setPreviewUnitId(unit.id)}
+                      >
+                        Preview route
+                      </button>
                       <button
                         type="button"
                         className="fleet-assign-action"
@@ -966,25 +1084,40 @@ export default function ControlRoom() {
                 </div>
 
                 <div className="dossier-card">
-                  <h4>Hospital Destination &amp; Recommendation</h4>
+                  <h4>Hospital Destination</h4>
                   {selectedEmergency.hospital ? (
                     <>
                       <p><b>Hospital:</b> {selectedEmergency.hospital.name}</p>
-                      <p><b>Route Distance:</b> {selectedEmergency.routeDistanceKm != null ? `${selectedEmergency.routeDistanceKm.toFixed(2)} km` : selectedEmergency.hospital.distanceKm ? `${selectedEmergency.hospital.distanceKm} km` : 'Calculated via routing'}</p>
-                      <p><b>Recommendation Rationale:</b> {selectedEmergency.hospital.reason}</p>
-                      <p><b>Routing Engine:</b> {selectedEmergency.etaSource === 'haversine_fallback' ? '⚠️ Haversine Fallback (Straight Line)' : selectedEmergency.etaSource || 'Road Graph A* (30 km/h)'}</p>
-                      <p><b>Emergency Ward Phone:</b> {selectedEmergency.hospital.phone || 'Standard ER Desk'}</p>
+                      <p><b>Distance:</b> {selectedEmergency.hospital.distanceKm} km</p>
+                      <p><b>Reason:</b> {selectedEmergency.hospital.reason}</p>
+                      <p><b>Emergency Ward Phone:</b> {selectedEmergency.hospital.phone}</p>
                     </>
                   ) : (
                     <p>No hospital allocated yet.</p>
                   )}
+                  <Link
+                    to={`/hospital-routing?caseId=${encodeURIComponent(selectedEmergency.id)}`}
+                    className="dossier-link"
+                    style={{ display: 'inline-block', marginTop: '6px' }}
+                  >
+                    Open Full Hospital Routing View ↗
+                  </Link>
                 </div>
               </div>
+
+              <HospitalRecommendationPanel
+                caseId={selectedEmergency.id}
+                pickup={{ lat: selectedEmergency.location.lat, lng: selectedEmergency.location.lng }}
+                emergencyType={selectedEmergency.typeId}
+                severity={selectedEmergency.severity}
+                onRecommendationReady={(rec) => setRecommendedHospitalRoute({ caseId: selectedEmergency.id, rec })}
+              />
 
               {/* Assigned Ambulance Info & Simulated Movement Button */}
               <div className="dossier-card amb-dispatch-card">
                 <h4>Ambulance Dispatch Coordination</h4>
                 {selectedEmergency.assignedAmbulance ? (
+                  <>
                   <div className="assigned-amb-box">
                     <div>
                       <strong>{selectedEmergency.assignedAmbulance.label}</strong>
@@ -1004,6 +1137,22 @@ export default function ControlRoom() {
                       </button>
                     </div>
                   </div>
+                  <DispatchRoutePanel
+                    ambulance={{
+                      lat: selectedEmergency.assignedAmbulance.lat,
+                      lng: selectedEmergency.assignedAmbulance.lng,
+                      label: selectedEmergency.assignedAmbulance.label,
+                      detail: `${selectedEmergency.assignedAmbulance.vehicleNumber} · ${selectedEmergency.assignedAmbulance.type}`,
+                    }}
+                    incident={{
+                      lat: selectedEmergency.location.lat,
+                      lng: selectedEmergency.location.lng,
+                      label: `${selectedEmergency.id} · ${selectedEmergency.typeLabel}`,
+                      detail: selectedEmergency.location.address,
+                    }}
+                    height={320}
+                  />
+                  </>
                 ) : (
                   <div className="no-amb-box">
                     <p>No ambulance unit has been assigned to this emergency.</p>

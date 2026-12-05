@@ -29,33 +29,46 @@ export interface AuthResponse {
   user: UserProfile
 }
 
-export interface DriverAmbulanceInfo {
-  id: string
-  label: string
-  vehicleNumber: string
-  status: string
-  lat?: number
-  lng?: number
-}
-
 export interface DispatchOfferDetails {
   attemptId: string
   attemptNo: number
+  emergencyId: string
+  caseCode: string
+  ambulanceId: string
+  driverId: string | null
   expiresAt: string
-  via?: string
-  case?: EmergencyCase
-  emergencyId?: string
-  caseCode?: string
-  ambulanceId?: string
-  driverId?: string | null
-  pickup?: LatLng
-  emergencyType?: string
-  severity?: string
-  etaMinutes?: number
+  pickup: LatLng
+  emergencyType: string
+  severity: string
+  etaMinutes: number
+}
+
+export interface DriverResponseRecord {
+  attemptId: string
+  attemptNo: number
+  status: 'not_dispatched' | 'pending' | 'accepted' | 'rejected' | 'timed_out'
+  offeredAt: string
+  expiresAt: string | null
+  respondedAt: string | null
+  via: string
+  caseId: string
+  emergencyId: string
+  emergencyType: string
+  patientName: string
+  severity: string
+  location: string
+  ambulanceId: string
+  ambulanceLabel: string
+  vehicleNumber: string
+  driverId: string | null
+  driverName: string
+  driverPhone: string
+  rejectionReason?: string | null
+  isDemo?: boolean
+  demoReassigned?: boolean
 }
 
 export interface DriverRequestsResponse {
-  ambulance?: DriverAmbulanceInfo | null
   pendingOffer: DispatchOfferDetails | null
   activeCase: EmergencyCase | null
 }
@@ -97,6 +110,62 @@ export interface RouteEstimate {
   source: string
   assumptions: string
 }
+
+export type HospitalNeed = 'ICU' | 'TRAUMA' | 'CARDIAC' | 'NEURO' | 'MATERNITY' | 'PAEDIATRIC' | 'GENERAL'
+
+export interface RecommendedHospitalOption {
+  hospitalId: string
+  name: string
+  lat?: number
+  lng?: number
+  distanceKm: number
+  etaMin: number
+  reason: string
+  bedDataStale: boolean
+}
+
+export interface HospitalRecommendationResult {
+  source: string
+  needs: HospitalNeed[]
+  recommended: RecommendedHospitalOption & { lat: number; lng: number }
+  alternatives: RecommendedHospitalOption[]
+  route: {
+    toHospitalId: string
+    distanceKm: number
+    etaMin: number
+    polyline: [number, number][]
+  }
+  warnings: Array<{ code: string; message: string }>
+  assumptions: {
+    eta_method?: string
+    average_speed_kmh?: number
+    live_traffic?: boolean
+    routing_algorithm?: string
+  }
+}
+
+export interface HospitalPreAlert {
+  id: string
+  caseCode: string
+  emergencyType: string
+  severity: string
+  patientName?: string | null
+  patientPhone?: string | null
+  description?: string | null
+  pickupAddress?: string | null
+  pickupLat: number
+  pickupLng: number
+  ambulanceLabel: string
+  ambulanceVehicleNumber?: string | null
+  hospitalId: string
+  hospitalName: string
+  hospitalAddress?: string | null
+  hospitalPhone?: string | null
+  etaMinutes: number
+  acknowledged: boolean
+  createdAt: string
+}
+
 export interface PublicTracking { caseCode: string; status: string; reporterName?: string; reporterPhone?: string; etaMinutes?: number; ambulance?: { label: string; vehicleNumber: string; driverFirstName: string }; hospitalName?: string; pickup?: string; pickupLocation?: {lat:number;lng:number}; hospitalLocation?: {lat:number;lng:number}; ambulanceLocation?: {lat:number;lng:number}; history: Array<{status:string;at:string}> }
 
 export interface Api {
@@ -106,6 +175,14 @@ export interface Api {
   abandonAICall(id: string): Promise<void>
   getPublicTracking(token: string): Promise<PublicTracking>
   getAmbulanceRoute(from: LatLng, to: LatLng): Promise<RouteEstimate>
+  recommendHospitalWithRoute(payload: {
+    caseId?: string
+    pickup: LatLng
+    emergencyType?: string
+    severity?: Severity
+    needs?: HospitalNeed[]
+    maxAlternatives?: number
+  }): Promise<HospitalRecommendationResult>
   // Auth
   login(email: string, password: string): Promise<AuthResponse>
   register(email: string, password: string, name: string, phone?: string): Promise<AuthResponse>
@@ -129,12 +206,7 @@ export interface Api {
 
   // Driver
   getDriverRequests(): Promise<DriverRequestsResponse>
-  sendDriverHeartbeat(payload?: {
-    lat: number
-    lng: number
-    heading?: number | null
-    speedKmh?: number | null
-  }): Promise<{ ok: boolean; ambulanceId?: string; label?: string; lastLocationAt?: string }>
+  listDriverResponses(): Promise<DriverResponseRecord[]>
   updateDriverJourney(caseId: string, status: CaseStatus): Promise<{ case: EmergencyCase }>
   acceptDispatch(attemptId: string): Promise<EmergencyCase>
   rejectDispatch(attemptId: string, reason?: string): Promise<{ ok: boolean }>
@@ -153,12 +225,6 @@ export interface Api {
 
   // Hospitals
   listHospitals(): Promise<Hospital[]>
-  getHospitalRecommendations(params: {
-    lat: number
-    lng: number
-    type?: EmergencyTypeId
-    severity?: Severity
-  }): Promise<any>
   getHospitalStatus(id: string): Promise<Hospital>
   updateHospitalStatus(
     id: string,
@@ -173,6 +239,8 @@ export interface Api {
 
   // Alerts
   listAlerts(): Promise<AlertItem[]>
+  listPreAlerts(): Promise<HospitalPreAlert[]>
+  createHospitalPreAlert(payload: Omit<HospitalPreAlert, 'id' | 'hospitalId' | 'hospitalName' | 'hospitalAddress' | 'hospitalPhone' | 'acknowledged' | 'createdAt'> & { hospitalName: string; hospitalAddress?: string; hospitalPhone?: string; ambulanceId?: string }): Promise<{ id: string; acknowledged: boolean; createdAt: string; hospitalId: string | null }>
   acknowledgeAlert(id: string): Promise<AlertItem>
 
   // Telephony
@@ -273,17 +341,16 @@ const realApi: Api = {
     method: 'POST',
     body: JSON.stringify({ from, to }),
   }),
+  recommendHospitalWithRoute: (payload) => request<HospitalRecommendationResult>('/routing/recommend-hospital', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }),
   // Auth
-  login: async (email, password) => {
-    const res = await request<AuthResponse>('/auth/login', {
+  login: (email, password) =>
+    request<AuthResponse>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
-    })
-    if (res?.token) {
-      setStoredToken(res.token)
-    }
-    return res
-  },
+    }),
   register: (email, password, name, phone) =>
     request<AuthResponse>('/auth/register', {
       method: 'POST',
@@ -325,14 +392,7 @@ const realApi: Api = {
 
   // Driver
   getDriverRequests: () => request<DriverRequestsResponse>('/driver/requests'),
-  sendDriverHeartbeat: (payload = { lat: 0, lng: 0 }) =>
-    request<{ ok: boolean; ambulanceId?: string; label?: string; lastLocationAt?: string }>(
-      '/driver/heartbeat',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+  listDriverResponses: () => request<DriverResponseRecord[]>('/admin/dispatch-responses'),
   updateDriverJourney: (caseId, status) =>
     request<{ case: EmergencyCase }>(`/driver/cases/${encodeURIComponent(caseId)}/status`, {
       method: 'PATCH',
@@ -366,14 +426,6 @@ const realApi: Api = {
 
   // Hospitals
   listHospitals: () => request<Hospital[]>('/hospitals'),
-  getHospitalRecommendations: (params) => {
-    const qs = new URLSearchParams()
-    qs.set('lat', String(params.lat))
-    qs.set('lng', String(params.lng))
-    if (params.type) qs.set('type', params.type)
-    if (params.severity) qs.set('severity', params.severity)
-    return request<any>(`/hospitals/recommend?${qs.toString()}`)
-  },
   getHospitalStatus: (id) => request<Hospital>(`/hospitals/${encodeURIComponent(id)}/status`),
   updateHospitalStatus: (id, payload) =>
     request<Hospital>(`/hospitals/${encodeURIComponent(id)}/status`, {
@@ -385,6 +437,8 @@ const realApi: Api = {
 
   // Alerts
   listAlerts: () => request<AlertItem[]>('/alerts'),
+  listPreAlerts: () => request<HospitalPreAlert[]>('/pre-alerts'),
+  createHospitalPreAlert: (payload) => request<{ id: string; acknowledged: boolean; createdAt: string; hospitalId: string | null }>('/pre-alerts', { method: 'POST', body: JSON.stringify(payload) }),
   acknowledgeAlert: (id) =>
     request<AlertItem>(`/alerts/${encodeURIComponent(id)}/acknowledge`, {
       method: 'PATCH',

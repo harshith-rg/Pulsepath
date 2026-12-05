@@ -1,25 +1,19 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ControlShell } from './ControlRoom'
 import { emergencyStore, type AmbulanceUnit, type EmergencyRecord } from '../services/emergencyStore'
 import { emergencyCaseToRecord } from '../services/caseAdapter'
 import { api } from '../api/client'
 import type { EmergencyCase } from '../types/contract'
 import { getSocket } from '../realtime/socket'
-import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet'
-import L from 'leaflet'
-import 'leaflet/dist/leaflet.css'
+import DispatchRoutePanel from '../components/DispatchRoutePanel'
+import LiveTrafficMap from '../components/LiveTrafficMap'
+import { escapeHtml, type MapMarker, type MapRoute } from '../components/map/mapTypes'
+import { computeDispatchRoutes, getCachedDispatchRoute, pointAlongPath, type DispatchRouteResult } from '../services/dispatchRouting'
+import { useDispatchSimulation } from '../services/dispatchSim'
+import { realTrafficConfigured } from '../services/trafficRoute'
 import './control-room.css'
 import fleetDataset from '../data/bengaluru_ambulances_demo.json'
 
-const emergencyPin = (severity: string) => L.divIcon({
-  className: 'aidflow-emergency-pin',
-  html: `<span style="display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:${severity === 'critical' ? '#dc2626' : severity === 'high' ? '#f97316' : '#eab308'};border:3px solid white;color:white;font-weight:900;box-shadow:0 2px 12px #0008">!</span>`,
-  iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -14],
-})
-
-
-const patrolAmbulancePin = L.divIcon({ className:'patrol-ambulance-pin', html:'<span>🚑</span>', iconSize:[28,28], iconAnchor:[14,14] })
-const patrolHospitalPin = L.divIcon({ className:'patrol-hospital-pin', html:'<span>H</span>', iconSize:[24,24], iconAnchor:[12,12] })
 
 const completeDemoFleet: AmbulanceUnit[] = (fleetDataset as Array<{id:string;label?:string;vehicleNumber?:string;driver?:string;driverPhone?:string;driverFirstName?:string;lat:number;lng:number;status?:string;type?:string;zone?:string;nearestHospitalName?:string}>).map((a, index) => ({
   id:a.id, label:a.label || a.id, vehicleNumber:a.vehicleNumber || `DEMO-${index+1}`,
@@ -31,14 +25,25 @@ const completeDemoFleet: AmbulanceUnit[] = (fleetDataset as Array<{id:string;lab
   lat:a.lat, lng:a.lng, zone:a.nearestHospitalName ? `Near ${a.nearestHospitalName}` : `${a.lat.toFixed(5)}, ${a.lng.toFixed(5)}`,
 }))
 
-function SelectedCaseMap({ selected }: { selected: EmergencyCase | null }) {
-  const map = useMap()
-  useEffect(() => {
-    if (selected?.pickup?.lat && selected?.pickup?.lng) {
-      map.flyTo([selected.pickup.lat, selected.pickup.lng], 16, { duration: 0.8 })
-    }
-  }, [selected?.id, selected?.pickup?.lat, selected?.pickup?.lng, map])
-  return null
+const routePrefix = (points: Array<[number, number]>, ratio: number): Array<[number, number]> => {
+  if (points.length < 2 || ratio <= 0) return []
+  if (ratio >= 1) return points
+  const lens = points.slice(1).map((p, i) => Math.hypot((p[1] - points[i][1]) * Math.cos((points[i][0] + p[0]) * Math.PI / 360), p[0] - points[i][0]))
+  let remaining = lens.reduce((a, b) => a + b, 0) * ratio
+  const out: Array<[number, number]> = [points[0]]
+  for (let i = 0; i < lens.length; i++) {
+    if (remaining >= lens[i]) { out.push(points[i + 1]); remaining -= lens[i]; continue }
+    const f = lens[i] ? remaining / lens[i] : 0
+    out.push([points[i][0] + (points[i + 1][0] - points[i][0]) * f, points[i][1] + (points[i + 1][1] - points[i][1]) * f])
+    break
+  }
+  return out
+}
+const routeBearing = (a: [number, number], b: [number, number]) => {
+  const r = Math.PI / 180
+  const y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r)
+  const x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r)
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360
 }
 
 export function LiveTracking() {
@@ -83,16 +88,101 @@ export function LiveTracking() {
     return () => { active = false }
   }, [selectedId, selected?.createdAt])
   const detail = selectedDetails?.id === selectedId ? selectedDetails : selected
-  const selectedAmbulance = selected?.ambulance ? completeDemoFleet.find(unit => unit.id === selected.ambulance?.id) : undefined
   const locatedCases = cases.filter(c => Number.isFinite(c.pickup?.lat) && Number.isFinite(c.pickup?.lng))
-  const center: [number, number] = selected?.pickup ? [selected.pickup.lat, selected.pickup.lng] : locatedCases[0]?.pickup ? [locatedCases[0].pickup.lat, locatedCases[0].pickup.lng] : [12.9716, 77.5946]
+  // Same simulation as the Ambulance Dispatch page: same ambulance, same route, same movement.
+  const sim = useDispatchSimulation({ caseId: selected?.id, pickup: selected?.pickup, createdAt: selected?.createdAt, frozen: selected?.status === 'cancelled', hospital: selected?.hospital })
+  const caseClosed = !selected || selected.status === 'cancelled'
+  const simLive = !caseClosed && sim.assigned && Boolean(sim.plan)
+  const simAmbulance = sim.assigned && sim.plan ? completeDemoFleet.find(unit => unit.id === sim.plan?.ambulance.id) : undefined
+  const selectedAmbulance = simAmbulance
+  // fallback: a unit assigned manually in this control room (only while the simulation is not driving the case)
+  const localRecord = selected ? emergencyStore.getEmergencies().find(e => e.id === selected.id) : undefined
+  const trackedUnit: AmbulanceUnit | undefined = simLive ? undefined : (!caseClosed && !sim.completed ? localRecord?.assignedAmbulance ?? undefined : undefined)
+  const [liveRoute, setLiveRoute] = useState<DispatchRouteResult | null>(null)
+  const [routeError, setRouteError] = useState('')
+  const [routeTick, setRouteTick] = useState(0)
+  const pickupLat = selected?.pickup?.lat
+  const pickupLng = selected?.pickup?.lng
+  useEffect(() => {
+    // live traffic: refresh route, ETA and colours every 90 s
+    if (!realTrafficConfigured()) return
+    const timer = window.setInterval(() => setRouteTick(n => n + 1), 90_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  useEffect(() => {
+    if (!trackedUnit || pickupLat == null || pickupLng == null) { setLiveRoute(null); setRouteError(''); return }
+    const ctrl = new AbortController()
+    let active = true
+    const cached = getCachedDispatchRoute(trackedUnit, { lat: pickupLat, lng: pickupLng })
+    if (cached) { setLiveRoute(cached); setRouteError('') } else { setLiveRoute(null) }
+    computeDispatchRoutes(trackedUnit, { lat: pickupLat, lng: pickupLng }, ctrl.signal)
+      .then(r => { if (active) { setLiveRoute(r); setRouteError('') } })
+      .catch((e: unknown) => { if (active) setRouteError(e instanceof Error ? e.message : 'Route could not be computed') })
+    return () => { active = false; ctrl.abort() }
+  }, [trackedUnit?.id, trackedUnit?.lat, trackedUnit?.lng, pickupLat, pickupLng, routeTick])
+
+  const trackMarkers = useMemo<MapMarker[]>(() => {
+    const list: MapMarker[] = locatedCases.map(c => ({
+      id: `incident-${c.id}`, kind: 'incident', lat: c.pickup.lat, lng: c.pickup.lng, severity: c.severity,
+      title: `${c.id} · ${c.type.replace(/_/g, ' ')}`,
+      html: `<div class="map-popup-card"><strong>${escapeHtml(c.id)} · ${escapeHtml(c.type.replace(/_/g, ' '))}</strong><p>${escapeHtml(c.severity.toUpperCase())} · ${escapeHtml(c.reporterName || 'Caller')}</p><p>📍 ${escapeHtml(c.pickup.address || `${c.pickup.lat}, ${c.pickup.lng}`)}</p></div>`,
+    }))
+    if (trackedUnit) {
+      list.push({
+        id: 'tracked-ambulance', kind: 'ambulance-route', lat: trackedUnit.lat, lng: trackedUnit.lng, title: trackedUnit.label,
+        html: `<div class="map-popup-card"><strong>🚑 ${escapeHtml(trackedUnit.label)}</strong><p>${escapeHtml(trackedUnit.vehicleNumber)} · Driver: ${escapeHtml(trackedUnit.driver)}</p></div>`,
+      })
+    }
+    if (simLive && sim.plan && sim.position) {
+      const u = sim.plan.ambulance
+      const activePoints = sim.phase === 'to-hospital' || sim.phase === 'completed' ? sim.hospitalPlan?.points ?? sim.plan.points : sim.plan.points
+      const ahead = pointAlongPath(activePoints, Math.min(1, sim.legProgress + 0.003))
+      const heading = routeBearing(sim.position, ahead)
+      list.push({
+        id: 'tracked-ambulance', kind: 'ambulance-route', lat: sim.position[0], lng: sim.position[1], heading, title: u.label,
+        html: `<div class="map-popup-card"><strong>🚑 ${escapeHtml(u.label)}</strong><p>${escapeHtml(u.vehicleNumber)} · Driver: ${escapeHtml(u.driver)}</p><p>${sim.phase === 'to-hospital' ? 'Heading to recommended hospital' : sim.phase === 'completed' ? 'Handed over to hospital' : 'Heading to patient'}</p></div>`,
+      })
+      if (!sim.completed) {
+        const [lat, lng] = pointAlongPath(activePoints, Math.min(1, sim.legProgress + 0.5))
+        list.push({ id: 'tracked-eta', kind: 'eta', lat, lng, title: `${Math.max(1, Math.ceil(sim.remainingEtaMin ?? sim.plan.etaMin))} min` })
+      }
+    } else if (liveRoute) {
+      const [lat, lng] = pointAlongPath(liveRoute.fastest.points, 0.5)
+      list.push({ id: 'tracked-eta', kind: 'eta', lat, lng, title: `${liveRoute.fastest.etaMin} min` })
+    }
+    if (selected?.hospital?.lat != null && selected?.hospital?.lng != null) {
+      list.push({ id: 'tracked-hospital', kind: 'hospital', lat: selected.hospital.lat, lng: selected.hospital.lng, title: selected.hospital.name,
+        html: `<div class="map-popup-card"><strong>✚ ${escapeHtml(selected.hospital.name)}</strong><p>Recommended hospital</p></div>` })
+    }
+    return list
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cases, trackedUnit, liveRoute, selected?.id, selected?.hospital?.name, simLive, sim.plan, sim.position, sim.progress, sim.phase, sim.hospitalPlan, sim.legProgress, sim.arrived, sim.completed, sim.remainingEtaMin])
+
+  const trackRoutes = useMemo<MapRoute[]>(() => {
+    if (simLive && sim.plan) {
+      const leg = sim.phase === 'to-hospital' || sim.phase === 'completed' ? sim.hospitalPlan : null
+      const points = leg?.points ?? sim.plan.points
+      return [{ id: 'live-route', kind: 'fastest', points, segments: leg?.segments ?? sim.plan.segments, travelledPoints: routePrefix(points, sim.legProgress) }]
+    }
+    if (liveRoute) return [{ id: 'live-route', kind: 'fastest', points: liveRoute.fastest.points, segments: liveRoute.fastest.segments }]
+    return []
+  }, [simLive, sim.plan, sim.phase, sim.hospitalPlan, sim.legProgress, liveRoute, trackedUnit, pickupLat, pickupLng])
+  const trackFocus = useMemo(() => {
+    if (simLive && sim.position) {
+      const hospitalPoints = sim.hospitalPlan?.points
+      const destination = sim.phase === 'to-hospital' || sim.phase === 'completed' ? hospitalPoints?.[hospitalPoints.length - 1] : selected?.pickup ? [selected.pickup.lat, selected.pickup.lng] as [number, number] : undefined
+      return { lat: (sim.position[0] + (destination?.[0] ?? sim.position[0])) / 2, lng: (sim.position[1] + (destination?.[1] ?? sim.position[1])) / 2, zoom: 14, nonce: Math.round(sim.legProgress * 1000) }
+    }
+    return !trackedUnit && pickupLat != null && pickupLng != null ? { lat: pickupLat, lng: pickupLng, zoom: 15, nonce: 1 } : null
+  }, [selected?.id, simLive, sim.position?.[0], sim.position?.[1], sim.phase, sim.hospitalPlan, sim.legProgress, trackedUnit?.id, pickupLat, pickupLng])
+  const trackFitKey = simLive && sim.plan ? `${selected?.id}|${sim.plan.ambulance.id}` : trackedUnit && liveRoute ? `${selected?.id}|${trackedUnit.id}|${liveRoute.computedAt}` : undefined
   const activeCases = cases.filter(c => !['completed','cancelled'].includes(c.status)).length
   const assignedUnits = cases.filter(c => c.ambulance && !['completed','cancelled'].includes(c.status)).length
   const resolvedToday = cases.filter(c => c.status === 'completed' && new Date(c.createdAt).toDateString() === new Date().toDateString()).length
   const hospitalCount = new Set(cases.filter(c => c.hospital?.id).map(c => c.hospital?.id)).size
 
   return (
-    <ControlShell title="Live Tracking" subtitle="Every emergency reported so far, with incident details and satellite imagery of its reported location.">
+    <ControlShell title="Live Tracking" subtitle={`Every emergency reported so far, with the ambulance route (blue) and ${realTrafficConfigured() ? 'live' : 'estimated'} traffic on the roads (green / yellow / red).`}>
       <section className="cr-metrics cr-live-metrics">
         <div className="cr-metric"><span className="metric-icon mint">🚨</span><div><span>Active emergencies</span><strong>{activeCases}</strong><small>Open cases</small></div></div>
         <div className="cr-metric"><span className="metric-icon blue">🚑</span><div><span>Units assigned</span><strong>{assignedUnits}</strong><small>Linked to active cases</small></div></div>
@@ -120,21 +210,17 @@ export function LiveTracking() {
           ))}
         </section>
         <section className="cr-panel control-map-panel">
-          <div className="hospital-list-head"><div><h2>Incident satellite map</h2><p>{selected ? `Focused on ${selected.id} · ${selected.pickup.address || 'GPS coordinates'}` : 'Select a reported emergency to focus the map.'}</p></div><span className="cr-live-pill"><i /> SATELLITE</span></div>
-          <div style={{ height: 470, width: '100%', borderRadius: 12, overflow: 'hidden' }}>
-            <MapContainer center={center} zoom={selected ? 16 : 6} scrollWheelZoom style={{ height: '100%', width: '100%' }}>
-              <TileLayer attribution='Imagery © Esri, Maxar, Earthstar Geographics' url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" />
-              <SelectedCaseMap selected={selected} />
-              {locatedCases.map(c => <Marker key={c.id} position={[c.pickup.lat, c.pickup.lng]} icon={emergencyPin(c.severity)} eventHandlers={{ click: () => setSelectedId(c.id) }}><Popup><strong>{c.id}</strong><br />{c.type} · {c.severity}<br />{c.reporterName}<br />{c.pickup.address || `${c.pickup.lat}, ${c.pickup.lng}`}</Popup></Marker>)}
-              {selectedAmbulance && <Marker position={[selectedAmbulance.lat, selectedAmbulance.lng]} icon={patrolAmbulancePin}><Popup><strong>{selectedAmbulance.label}</strong><br />{selectedAmbulance.vehicleNumber}<br />Driver: {selectedAmbulance.driver}<br />Contact: {selectedAmbulance.driverPhone} (demo)</Popup></Marker>}
-              {selected?.hospital?.lat != null && selected?.hospital?.lng != null && <Marker position={[selected.hospital.lat, selected.hospital.lng]} icon={patrolHospitalPin}><Popup><strong>{selected.hospital.name}</strong><br />Recommended hospital</Popup></Marker>}
-            </MapContainer>
-          </div>
+          <div className="hospital-list-head"><div><h2>Live tracking map</h2><p>{selected ? (simLive && sim.plan ? `${sim.plan.ambulance.label} → ${selected.id} · ${sim.phase === 'to-hospital' ? `on the way to hospital · ${Math.max(1, Math.ceil(sim.remainingEtaMin ?? sim.hospitalPlan?.etaMin ?? 1))} min` : sim.phase === 'completed' ? 'handed over to hospital' : sim.arrived ? 'arrived at the emergency' : `${Math.max(1, Math.ceil(sim.remainingEtaMin ?? sim.plan.etaMin))} min to go`} · ${(sim.phase === 'to-hospital' || sim.phase === 'completed' ? sim.hospitalPlan?.distanceKm ?? sim.plan.distanceKm : sim.plan.distanceKm).toFixed(1)} km${sim.plan.trafficLive && sim.plan.trafficDelayMin > 0 ? ` · +${sim.plan.trafficDelayMin} min traffic` : ''}` : trackedUnit ? `${trackedUnit.label} → ${selected.id}${liveRoute ? ` · ${liveRoute.fastest.etaMin} min · ${liveRoute.fastest.distanceKm.toFixed(1)} km${liveRoute.realTraffic && liveRoute.realTraffic.delayMin > 0 ? ` · +${liveRoute.realTraffic.delayMin} min traffic` : ''}` : routeError ? ' · road route unavailable; no straight-line overlay shown' : ' · finding route…'}` : `Focused on ${selected.id} · ${selected.pickup.address || 'GPS coordinates'} · ${caseClosed || sim.completed ? 'case completed, no active route' : 'no ambulance assigned yet'}`) : 'Select a reported emergency to focus the map.'}</p></div><span className="cr-live-pill"><i /> {realTrafficConfigured() ? 'LIVE TRAFFIC' : 'ESTIMATED TRAFFIC'}</span></div>
+          <LiveTrafficMap markers={trackMarkers} routes={trackRoutes} focus={trackFocus} fitKey={trackFitKey} height={470} zoom={13} mapType="hybrid" className="live-tracking-map" onAction={() => undefined} />
+          {selected && sim.plan && <div className="cr-sim-controls"><button type="button" onClick={sim.startSimulation}>Start Simulation</button><button type="button" onClick={sim.resetSimulation}>Reset Simulation</button></div>}
+          {simLive && sim.plan && <p className="dispatch-route-foot" style={{ padding: '0 4px' }}>Blue = route, yellow = slow traffic, red = heavy traffic. {sim.plan.trafficLabel}. Same ambulance and route as the Ambulance Dispatch page; shown until the case is completed.</p>}
+          {!simLive && liveRoute && <p className="dispatch-route-foot" style={{ padding: '0 4px' }}>Blue = route, yellow = slow traffic, red = extreme traffic.{liveRoute.realTrafficError ? ` Live traffic unavailable (${liveRoute.realTrafficError}); showing the modelled estimate.` : liveRoute.realTraffic ? ' Updated every 90 seconds from the live traffic provider.' : ' Add a Google Maps or TomTom key in .env for real-time traffic.'}</p>}
           {detail ? <div className="incident-dossier">
             <header className="incident-dossier-head"><div><span className="cr-eyebrow">INCIDENT REPORT</span><h2>{detail.id}</h2><p>{detail.pickup.address || `GPS ${detail.pickup.lat.toFixed(5)}, ${detail.pickup.lng.toFixed(5)}`}</p></div><span className={'cr-status ' + (detail.severity === 'critical' ? 'new' : 'processing')}>{detail.severity.toUpperCase()}</span></header>
-            <div className="incident-progress"><div className="incident-progress-step active"><b>01</b><span>Reported</span><small>{new Date(detail.createdAt).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'})}</small></div><div className={'incident-progress-step '+(detail.ambulance?'active':'')}><b>02</b><span>Ambulance</span><small>{detail.ambulance ? 'Assigned' : 'Waiting'}</small></div><div className={'incident-progress-step '+(['reached_patient','heading_to_hospital','handed_over','completed'].includes(detail.status)?'active':'')}><b>03</b><span>En route</span><small>{detail.etaMinutes != null ? `${detail.etaMinutes} min ETA` : 'ETA unavailable'}</small></div><div className={'incident-progress-step '+(detail.status==='completed'?'active':'')}><b>04</b><span>At hospital</span><small>{detail.hospital?.name || 'Pending'}</small></div></div>
+            <div className="incident-progress"><div className="incident-progress-step active"><b>01</b><span>Reported</span><small>{new Date(detail.createdAt).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'})}</small></div><div className={'incident-progress-step '+(simAmbulance||detail.ambulance?'active':'')}><b>02</b><span>Ambulance</span><small>{simAmbulance||detail.ambulance ? 'Assigned' : 'Waiting'}</small></div><div className={'incident-progress-step '+(['reached_patient','heading_to_hospital','handed_over','completed'].includes(detail.status)?'active':'')}><b>03</b><span>En route</span><small>{detail.etaMinutes != null ? `${detail.etaMinutes} min ETA` : 'ETA unavailable'}</small></div><div className={'incident-progress-step '+(detail.status==='completed'?'active':'')}><b>04</b><span>At hospital</span><small>{detail.hospital?.name || 'Pending'}</small></div></div>
             <section className="incident-detail-section"><div className="incident-detail-title"><span>REPORT DETAILS</span><b>{detail.type.replace(/_/g,' ').toUpperCase()}</b></div><p className="incident-context">{detail.description || 'No special context provided by caller.'}</p><div className="incident-facts"><div><small>Patients</small><strong>1</strong></div><div><small>Conscious</small><strong>Not provided</strong></div><div><small>Breathing</small><strong>Not provided</strong></div><div><small>Reported by</small><strong>{detail.reporterName || 'Not provided'}</strong></div><div><small>Phone</small><strong>{detail.reporterPhone || 'Not provided'}</strong></div><div><small>Reported</small><strong>{new Date(detail.createdAt).toLocaleString('en-IN')}</strong></div></div></section>
-            <section className="incident-detail-section"><div className="incident-detail-title"><span>RESPONSE STATUS</span><b>{detail.status.replace(/_/g,' ').toUpperCase()}</b></div><div className="incident-facts"><div><small>Ambulance</small><strong>{detail.ambulance?.label || 'Not assigned yet'}</strong></div><div><small>Vehicle</small><strong>{detail.ambulance?.vehicleNumber || 'Not assigned'}</strong></div><div><small>Driver</small><strong>{detail.ambulance?.driverFirstName || 'Pending'}</strong></div><div><small>Driver contact</small><strong>{selectedAmbulance?.driverPhone || 'Not assigned'}</strong></div><div><small>ETA</small><strong>{detail.etaMinutes != null ? `${detail.etaMinutes} min (estimate)` : 'Calculating…'}</strong></div><div><small>Recommended hospital</small><strong>{detail.hospital?.name || 'Pending recommendation'}</strong></div></div></section>
+            <section className="incident-detail-section"><div className="incident-detail-title"><span>RESPONSE STATUS</span><b>{detail.status.replace(/_/g,' ').toUpperCase()}</b></div><div className="incident-facts"><div><small>Ambulance</small><strong>{simAmbulance?.label || detail.ambulance?.label || 'Not assigned yet'}</strong></div><div><small>Vehicle</small><strong>{simAmbulance?.vehicleNumber || detail.ambulance?.vehicleNumber || 'Not assigned'}</strong></div><div><small>Driver</small><strong>{simAmbulance?.driver || detail.ambulance?.driverFirstName || 'Pending'}</strong></div><div><small>Driver contact</small><strong>{selectedAmbulance?.driverPhone || 'Not assigned'}</strong></div><div><small>ETA</small><strong>{detail.etaMinutes != null ? `${detail.etaMinutes} min (estimate)` : 'Calculating…'}</strong></div><div><small>Recommended hospital</small><strong>{detail.hospital?.name || 'Pending recommendation'}</strong></div></div></section>
+            {selectedAmbulance && <section className="incident-detail-section"><div className="incident-detail-title"><span>DISPATCH ROUTE</span><b>DIJKSTRA · SHORTEST &amp; FASTEST</b></div><DispatchRoutePanel ambulance={{ lat: selectedAmbulance.lat, lng: selectedAmbulance.lng, label: selectedAmbulance.label, detail: `${selectedAmbulance.vehicleNumber} · ${selectedAmbulance.type}` }} incident={{ lat: detail.pickup.lat, lng: detail.pickup.lng, label: `${detail.id} · ${detail.type.replace(/_/g, ' ')}`, detail: detail.pickup.address || 'Reported location' }} height={300} /></section>}
             <section className="incident-detail-section"><div className="incident-detail-title"><span>STATUS HISTORY</span></div>{detail.history?.length ? detail.history.map((h,i)=><p key={`${h.status}-${i}`} className="cr-card-copy">{new Date(h.at).toLocaleString('en-IN')} — {h.status.replace(/_/g,' ')}</p>) : <p className="cr-card-copy">No status updates recorded.</p>}</section>
           </div> : <div style={{ padding: 20 }}><p>Select a report to see its full information and zoom to its exact reported location.</p></div>}
         </section>
@@ -237,7 +323,6 @@ export function DeliveryPatrol() {
 
 export function AlertsPage() {
   const [reports, setReports] = useState<EmergencyRecord[]>([])
-  const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const refresh = useCallback(async () => {
@@ -256,7 +341,6 @@ export function AlertsPage() {
     const timer = window.setInterval(() => { void refresh() }, 15000)
     return () => { socket.off('case:created', refresh); socket.off('case:status', refresh); window.clearInterval(timer) }
   }, [refresh])
-  const selectedAlert = reports.find(r => r.id === selectedAlertId) ?? reports[0] ?? null
   const newCount = reports.filter((r) => r.status === 'NEW').length
   const processingCount = reports.filter((r) => ['ACKNOWLEDGED', 'AMBULANCE ASSIGNED', 'DISPATCHED', 'PATIENT PICKED UP'].includes(r.status)).length
   const completedCount = reports.filter((r) => r.status === 'COMPLETED').length
@@ -269,32 +353,7 @@ export function AlertsPage() {
         <div className="cr-metric"><span className="metric-icon blue">▤</span><div><span>Total reports</span><strong>{reports.length}</strong><small>All received reports</small></div></div>
       </section>
       {error && <div role="alert" className="cr-error-banner">{error}</div>}
-      <div className="cr-section-head"><div><h2>Incoming emergency reports</h2><p>{loading ? 'Loading reports…' : `${reports.length} reports loaded from the shared backend.`}</p></div></div>
-      <div className="cr-alert-map-layout">
-        <section className="cr-panel">
-          <div className="hospital-list-head"><div><h2>Reported incident map</h2><p>Select a pin to inspect its emergency report</p></div><span className="cr-live-pill">SATELLITE</span></div>
-          <div style={{height:420,width:'100%'}} className="alerts-satellite-map">
-            <MapContainer key={selectedAlert?.id || 'all-alerts'} center={selectedAlert ? [selectedAlert.location.lat,selectedAlert.location.lng] : [12.9716,77.5946]} zoom={selectedAlert?14:11} scrollWheelZoom style={{height:'100%',width:'100%'}}>
-              <TileLayer attribution='Imagery © Esri, Maxar, Earthstar Geographics' url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" />
-              {reports.filter(r=>Number.isFinite(r.location.lat)&&Number.isFinite(r.location.lng)).map(r=><Marker key={r.id} position={[r.location.lat,r.location.lng]} icon={emergencyPin(r.severity.toLowerCase())} eventHandlers={{click:()=>setSelectedAlertId(r.id)}}><Popup><strong>{r.id}</strong><br/>{r.typeLabel} · {r.severity}<br/>{r.location.address}</Popup></Marker>)}
-            </MapContainer>
-          </div>
-        </section>
-        <section className="cr-panel cr-alert-selected">
-          {selectedAlert ? <div style={{padding:18}}>
-            <span className="cr-eyebrow">SELECTED EMERGENCY</span><h2>{selectedAlert.typeEmoji} {selectedAlert.typeLabel}</h2><p className="cr-card-copy">{selectedAlert.id} · {selectedAlert.severity}</p>
-            <p className="cr-card-copy"><b>Location:</b> {selectedAlert.location.address}</p>
-            <p className="cr-card-copy"><b>Reported by:</b> {selectedAlert.caller.name} · {selectedAlert.caller.phone}</p>
-            <p className="cr-card-copy"><b>Status:</b> {selectedAlert.status}</p>
-            <p className="cr-card-copy"><b>Ambulance:</b> {selectedAlert.assignedAmbulance?.label || 'Awaiting assignment'}</p>
-            <p className="cr-card-copy"><b>Driver:</b> {selectedAlert.assignedAmbulance?.driver || 'Pending'}</p>
-            <p className="cr-card-copy"><b>ETA:</b> {selectedAlert.etaMinutes != null ? `${selectedAlert.etaMinutes} min (estimate)` : 'Not available'}</p>
-            <p className="cr-card-copy"><b>Hospital:</b> {selectedAlert.hospital?.name || 'Pending recommendation'}</p>
-            <p className="cr-card-copy">{selectedAlert.medicalNotes || 'No additional notes.'}</p>
-          </div> : <div className="cr-empty">No report selected yet.</div>}
-        </section>
-      </div>
-      <section className="cr-panel alerts-register"><div className="hospital-list-head"><div><h2>Emergency alerts register</h2><p>All reported incidents · select a row to focus its map pin</p></div><span className="cr-live-pill">{reports.length} RECORDS</span></div><div className="alerts-register-scroll"><table className="alerts-register-table"><thead><tr><th>Incident</th><th>Emergency type</th><th>Reported by</th><th>Latitude</th><th>Longitude</th><th>Time</th><th>Status</th><th>Severity</th><th>Location</th></tr></thead><tbody>{reports.map(r=><tr key={r.id} className={selectedAlertId===r.id?'selected':''} onClick={()=>setSelectedAlertId(r.id)} tabIndex={0} onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setSelectedAlertId(r.id)}}}><td><strong>{r.id}</strong></td><td><span className="alert-type-cell">{r.typeId==='poisoning'?'☣️':r.typeEmoji} {r.typeLabel}</span></td><td>{r.caller.name||'Not provided'}</td><td>{r.location.lat.toFixed(5)}</td><td>{r.location.lng.toFixed(5)}</td><td>{r.timeString}</td><td>{r.status}</td><td><span className={'cr-status '+(r.severity==='Critical'?'new':'processing')}>{r.severity}</span></td><td>{r.location.address||'GPS location'}</td></tr>)}</tbody></table>{!loading&&reports.length===0&&<p className="cr-empty">No emergency reports have been received yet.</p>}{loading&&<p className="cr-empty">Loading reports…</p>}</div></section>
+      <section className="cr-panel alerts-register"><div className="hospital-list-head"><div><h2>Emergency alerts register</h2><p>All reported incidents received from the user emergency page</p></div><span className="cr-live-pill">{reports.length} RECORDS</span></div><div className="alerts-register-scroll"><table className="alerts-register-table"><thead><tr><th>Incident</th><th>Emergency type</th><th>Reported by</th><th>Latitude</th><th>Longitude</th><th>Time</th><th>Status</th><th>Severity</th><th>Location</th></tr></thead><tbody>{reports.map(r=><tr key={r.id}><td><strong>{r.id}</strong></td><td><span className="alert-type-cell">{r.typeId==='poisoning'?'☣️':r.typeEmoji} {r.typeLabel}</span></td><td>{r.caller.name||'Not provided'}</td><td>{r.location.lat.toFixed(5)}</td><td>{r.location.lng.toFixed(5)}</td><td>{r.timeString}</td><td>{r.status}</td><td><span className={'cr-status '+(r.severity==='Critical'?'new':'processing')}>{r.severity}</span></td><td>{r.location.address||'GPS location'}</td></tr>)}</tbody></table>{!loading&&reports.length===0&&<p className="cr-empty">No emergency reports have been received yet.</p>}{loading&&<p className="cr-empty">Loading reports…</p>}</div></section>
     </ControlShell>
   )
 }

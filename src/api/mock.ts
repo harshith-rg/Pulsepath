@@ -187,6 +187,13 @@ export const mockApi: Api = {
   sendAICallTurn: async () => { throw new Error('AI calls require the AidFlow backend.') },
   finalizeAICall: async () => { throw new Error('AI calls require the AidFlow backend.') },
   abandonAICall: async () => undefined,
+  listPreAlerts: async () => [],
+  createHospitalPreAlert: async () => ({
+    id: `PRE-DEMO-${Date.now()}`,
+    acknowledged: false,
+    createdAt: new Date().toISOString(),
+    hospitalId: null,
+  }),
   getPublicTracking: async () => { throw new Error('Public tracking requires the AidFlow backend.') },
   getAmbulanceRoute: async (from, to) => {
     const rad = (v: number) => v * Math.PI / 180
@@ -195,6 +202,49 @@ export const mockApi: Api = {
     const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(from.lat)) * Math.cos(rad(to.lat)) * Math.sin(dLng / 2) ** 2
     const distanceKm = 6371 * 2 * Math.asin(Math.sqrt(a)) * 1.3
     return { distanceKm, durationMin: Math.max(1, Math.round(distanceKm / 35 * 60)), geometry: [from, to], source: 'demo-estimate', assumptions: 'Straight-line demo estimate; no road graph available in mock mode.' }
+  },
+  recommendHospitalWithRoute: async (payload) => {
+    const hospitals = await loadHospitals()
+    const sorted = [...hospitals].sort((a, b) => distanceKm(payload.pickup, a) - distanceKm(payload.pickup, b))
+    const best = sorted[0] || { id: 'H01', name: 'Demo General Hospital', lat: 12.9716, lng: 77.5946 }
+    const dist = Math.round(distanceKm(payload.pickup, best) * 1.3 * 100) / 100
+    const eta = Math.max(1, Math.round((dist / 35) * 60 * 10) / 10)
+    return {
+      source: 'demo-estimate',
+      needs: payload.needs || ['GENERAL'],
+      recommended: {
+        hospitalId: best.id,
+        name: best.name,
+        lat: best.lat,
+        lng: best.lng,
+        distanceKm: dist,
+        etaMin: eta,
+        reason: `Nearest operational hospital (${eta} min ETA).`,
+        bedDataStale: false,
+      },
+      alternatives: sorted.slice(1, 1 + (payload.maxAlternatives ?? 3)).map((h) => {
+        const d = Math.round(distanceKm(payload.pickup, h) * 1.3 * 100) / 100
+        const e = Math.max(1, Math.round((d / 35) * 60 * 10) / 10)
+        return {
+          hospitalId: h.id,
+          name: h.name,
+          lat: h.lat,
+          lng: h.lng,
+          distanceKm: d,
+          etaMin: e,
+          reason: `${e} min ETA`,
+          bedDataStale: false,
+        }
+      }),
+      route: {
+        toHospitalId: best.id,
+        distanceKm: dist,
+        etaMin: eta,
+        polyline: [[payload.pickup.lat, payload.pickup.lng], [best.lat, best.lng]],
+      },
+      warnings: [],
+      assumptions: { eta_method: 'demo estimate', average_speed_kmh: 35, live_traffic: false, routing_algorithm: 'demo' },
+    }
   },
   async createEmergency(input) {
     await sleep(700)
@@ -409,21 +459,16 @@ export const mockApi: Api = {
     }
   },
 
+  async listDriverResponses() {
+    await sleep(100)
+    return []
+  },
+
   async getDriverRequests() {
     await sleep(100)
     return {
       pendingOffer: null,
       activeCase: null,
-    }
-  },
-
-  async sendDriverHeartbeat(_payload = { lat: 0, lng: 0 }) {
-    await sleep(50)
-    return {
-      ok: true,
-      ambulanceId: 'AMB-01',
-      label: 'Unit 01',
-      lastLocationAt: new Date().toISOString(),
     }
   },
 
@@ -459,22 +504,6 @@ export const mockApi: Api = {
 
   async updateAmbulanceLocation(_payload) {
     return { applied: true }
-  },
-
-  async getHospitalRecommendations(params: { lat: number; lng: number }) {
-    await sleep(100)
-    const list = await loadHospitals()
-    const top = list[0]
-    return {
-      recommended: top,
-      alternatives: list.slice(1, 3),
-      reason: 'Recommended facility nearest to incident',
-      distanceKm: 3.5,
-      etaMinutes: 7,
-      etaSource: 'mock',
-      geometry: [{ lat: params.lat, lng: params.lng }, { lat: top?.lat || 12.97, lng: top?.lng || 77.59 }],
-      filteredOut: [],
-    }
   },
 
   async getHospitalStatus(id) {

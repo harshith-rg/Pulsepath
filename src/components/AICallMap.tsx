@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet'
 import L from 'leaflet'
+import { createAmbulanceDivIcon, createHospitalDivIcon } from './map/svgMarkers'
 import 'leaflet/dist/leaflet.css'
 import './AICallScreen.css'
 import bengaluruHospitals from '../data/bengaluru_hospitals_merged.json'
@@ -17,8 +18,8 @@ const MAP_HOSPITAL_COUNT = 5
 const MAP_AMBULANCE_COUNT = 5
 
 const userIcon = L.divIcon({ className: 'acm-marker', html: '<span class="acm-emergency-marker"><i></i><b></b></span>', iconSize: [54, 54], iconAnchor: [27, 27] })
-const hospitalIcon = L.divIcon({ className: 'acm-marker', html: '<span class="acm-hospital">âœš</span>', iconSize: [28, 28], iconAnchor: [14, 14], popupAnchor: [0, -14] })
-const ambulanceIcon = L.divIcon({ className: 'acm-marker', html: '<span class="acm-ambulance">ðŸš‘</span>', iconSize: [32, 32], iconAnchor: [16, 16], popupAnchor: [0, -14] })
+const hospitalIcon = createHospitalDivIcon({ variant: 'directory' })
+const ambulanceIcon = createAmbulanceDivIcon({ variant: 'active' })
 
 function haversineKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
   const R = 6371
@@ -129,12 +130,12 @@ export default function AICallMap({ position, status, heading = 'LIVE LOCATION Â
             ))}
             {assignedAmbulance && (
               <>
-                {ambulanceRoute?.geometry && ambulanceRoute.geometry.length >= 2 && (
-                  <Polyline
-                    positions={ambulanceRoute.geometry.map(point => [point.lat, point.lng] as [number, number])}
-                    pathOptions={{ color: '#fbbf24', weight: 6, opacity: 0.92 }}
-                  />
-                )}
+                <Polyline
+                  positions={ambulanceRoute?.geometry?.length
+                    ? ambulanceRoute.geometry.map(point => [point.lat, point.lng] as [number, number])
+                    : [[assignedAmbulance.lat, assignedAmbulance.lng], [position.lat, position.lng]]}
+                  pathOptions={{ color: '#fbbf24', weight: 6, opacity: 0.92 }}
+                />
                 <Marker position={[assignedAmbulance.lat, assignedAmbulance.lng]} icon={ambulanceIcon} zIndexOffset={1000}>
                   <Popup><strong>{assignedAmbulance.name}</strong><br />Assigned to your case<br /><small>Demo position, not live GPS</small></Popup>
                 </Marker>
@@ -163,7 +164,7 @@ export default function AICallMap({ position, status, heading = 'LIVE LOCATION Â
         <div className="acm-route-summary" role="status">
           <div><small>AMBULANCE ROUTE TO YOU</small><strong>{ambulanceRoute.distanceKm.toFixed(1)} km</strong></div>
           <div><small>ESTIMATED ARRIVAL</small><strong>{ambulanceRoute.durationMin} min</strong></div>
-          <p>{ambulanceRoute.source === 'graph' ? "Shortest path calculated with Dijkstra on AidFlow's Bengaluru demo road graph." : ambulanceRoute.source === 'python' || ambulanceRoute.source === 'python_astar' ? "Shortest path calculated with A* on Python OSM road graph." : "Straight-line fallback estimate (30 km/h); road routing unavailable or coordinates outside coverage."} Traffic is not included.</p>
+          <p>{ambulanceRoute.source === 'graph' ? "Shortest path calculated with Dijkstra on AidFlow's Bengaluru demo road graph." : "Straight-line fallback estimate; the ambulance location is outside the demo road graph."} Traffic is not included.</p>
         </div>
       )}
       <div className="acm-legend">

@@ -1,0 +1,886 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { MapContainer, Marker, Polyline, Popup, TileLayer, Tooltip, useMap, useMapEvents } from 'react-leaflet'
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
+import './hospital-routing.css'
+import { ControlShell } from './ControlRoom'
+import { api, type HospitalNeed, type HospitalRecommendationResult } from '../api/client'
+import { defaultNeedsForCase } from '../components/HospitalRecommendationPanel'
+import { createAmbulanceDivIcon, createHospitalDivIcon } from '../components/map/svgMarkers'
+import type { EmergencyCase, Hospital, LatLng } from '../types/contract'
+
+const CAPABILITY_OPTIONS: Array<{ id: HospitalNeed; label: string }> = [
+  { id: 'ICU', label: 'Intensive care (ICU)' },
+  { id: 'TRAUMA', label: 'Trauma surgery' },
+  { id: 'CARDIAC', label: 'Cardiac / cath lab' },
+  { id: 'NEURO', label: 'Neuro / stroke' },
+  { id: 'MATERNITY', label: 'Maternity' },
+  { id: 'PAEDIATRIC', label: 'Paediatric' },
+  { id: 'GENERAL', label: 'General medicine' },
+]
+
+const BENGALURU_DEFAULT: LatLng = { lat: 12.9716, lng: 77.5946 }
+
+const pickupPinIcon = L.divIcon({
+  className: '',
+  html: '<div class="hr-marker-pickup" title="Emergency Pickup"></div>',
+  iconSize: [24, 24],
+  iconAnchor: [12, 12],
+})
+
+const hospitalBgIcon = createHospitalDivIcon({ variant: 'directory' })
+
+const hospitalDestIcon = createHospitalDivIcon({ variant: 'recommended' })
+
+const ambulanceMovingIcon = createAmbulanceDivIcon({ variant: 'active' })
+
+function haversineMeters(a: [number, number], b: [number, number]): number {
+  const R = 6371000
+  const toRad = (d: number) => (d * Math.PI) / 180
+  const dLat = toRad(b[0] - a[0])
+  const dLng = toRad(b[1] - a[1])
+  const x =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.sin(dLng / 2) ** 2
+  return 2 * R * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x))
+}
+
+function buildCumulativeDistances(pts: [number, number][]): { cum: number[]; total: number } {
+  const cum = [0]
+  for (let i = 1; i < pts.length; i++) {
+    cum.push(cum[i - 1] + haversineMeters(pts[i - 1], pts[i]))
+  }
+  return { cum, total: cum[cum.length - 1] || 0 }
+}
+
+function interpolateAlongRoad(
+  pts: [number, number][],
+  cum: number[],
+  total: number,
+  frac: number,
+): { idx: number; pos: [number, number] } | null {
+  if (pts.length === 0) return null
+  if (pts.length === 1 || frac <= 0 || total <= 0) return { idx: 0, pos: pts[0] }
+  if (frac >= 1) return { idx: pts.length - 1, pos: pts[pts.length - 1] }
+
+  const d = frac * total
+  let lo = 0
+  let hi = cum.length - 1
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1
+    if (cum[mid] <= d) lo = mid
+    else hi = mid
+  }
+  const seg = cum[hi] - cum[lo]
+  const f = seg > 0 ? (d - cum[lo]) / seg : 0
+  const a = pts[lo]
+  const b = pts[hi]
+  return {
+    idx: lo,
+    pos: [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f],
+  }
+}
+
+function MapController({
+  polyline,
+  center,
+  fitNonce,
+  recentreNonce,
+  isFullscreen,
+  reduceMotion,
+  onPickPoint,
+}: {
+  polyline: [number, number][]
+  center: LatLng
+  fitNonce: number
+  recentreNonce: number
+  isFullscreen: boolean
+  reduceMotion: boolean
+  onPickPoint: (pt: LatLng) => void
+}) {
+  const map = useMap()
+
+  useMapEvents({
+    click(e) {
+      onPickPoint({ lat: e.latlng.lat, lng: e.latlng.lng })
+    },
+  })
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      map.invalidateSize()
+    }, 80)
+    return () => window.clearTimeout(id)
+  }, [map, isFullscreen])
+
+  useEffect(() => {
+    if (polyline.length >= 2) {
+      map.fitBounds(L.latLngBounds(polyline), {
+        padding: [48, 48],
+        maxZoom: 15,
+        animate: !reduceMotion,
+      })
+    }
+  }, [map, polyline, fitNonce, reduceMotion])
+
+  useEffect(() => {
+    if (recentreNonce > 0) {
+      map.setView([center.lat, center.lng], 13, { animate: !reduceMotion })
+    }
+  }, [map, center.lat, center.lng, recentreNonce, reduceMotion])
+
+  return null
+}
+
+export default function HospitalRouting() {
+  const [searchParams] = useSearchParams()
+  const initialCaseId = searchParams.get('caseId')
+
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('aidflow_hr_theme') === 'dark' ? 'dark' : 'light'
+    } catch {
+      return 'light'
+    }
+  })
+  const [reduceMotion, setReduceMotion] = useState<boolean>(() => {
+    try {
+      return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+    } catch {
+      return false
+    }
+  })
+  const [motionNotice, setMotionNotice] = useState<string | null>(null)
+  const [showAbout, setShowAbout] = useState<boolean>(false)
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false)
+
+  const [cases, setCases] = useState<EmergencyCase[]>([])
+  const [selectedCaseId, setSelectedCaseId] = useState<string>(initialCaseId || '')
+  const [pickup, setPickup] = useState<LatLng>(BENGALURU_DEFAULT)
+  const [needs, setNeeds] = useState<HospitalNeed[]>(['ICU', 'CARDIAC'])
+  const [maxAlternatives, setMaxAlternatives] = useState<number>(3)
+
+  const [hospitals, setHospitals] = useState<Hospital[]>([])
+  const [showHospitals, setShowHospitals] = useState<boolean>(true)
+  const [fitNonce, setFitNonce] = useState<number>(0)
+  const [recentreNonce, setRecentreNonce] = useState<number>(0)
+
+  const [loading, setLoading] = useState<boolean>(false)
+  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<HospitalRecommendationResult | null>(null)
+  const [activeRoute, setActiveRoute] = useState<{
+    label: string
+    hospitalId: string
+    lat: number
+    lng: number
+    distanceKm: number
+    etaMin: number
+    polyline: [number, number][]
+  } | null>(null)
+  const [roundTripMs, setRoundTripMs] = useState<number | null>(null)
+  const [preAlertStatus, setPreAlertStatus] = useState<string | null>(null)
+
+  // Smooth 60fps distance-based route preview state (0..1)
+  const [progress, setProgress] = useState<number>(1)
+  const [playing, setPlaying] = useState<boolean>(false)
+  const [speed, setSpeed] = useState<1 | 2 | 4>(1)
+  const rafRef = useRef<number>(0)
+  const lastFrameRef = useRef<number>(0)
+
+  const showToast = (msg: string) => {
+    setMotionNotice(msg)
+    window.setTimeout(() => setMotionNotice(null), 2600)
+  }
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreen(false)
+        setShowAbout(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const toggleTheme = () => {
+    setTheme((prev) => {
+      const next = prev === 'light' ? 'dark' : 'light'
+      try {
+        localStorage.setItem('aidflow_hr_theme', next)
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }
+
+  const toggleReduceMotion = () => {
+    setReduceMotion((prev) => {
+      const next = !prev
+      if (next) {
+        setPlaying(false)
+        cancelAnimationFrame(rafRef.current)
+        setProgress(1)
+        showToast('Reduce motion enabled — route shown without animation.')
+      } else {
+        showToast('Smooth route animation enabled.')
+      }
+      return next
+    })
+  }
+
+  useEffect(() => {
+    void api.listControlRoomCases().then((list) => {
+      setCases(list)
+      const target =
+        (initialCaseId && list.find((c) => c.id === initialCaseId)) ||
+        list.find((c) => c.status !== 'completed' && c.status !== 'cancelled') ||
+        list[0]
+      if (target) {
+        setSelectedCaseId(target.id)
+        setPickup({ lat: target.pickup.lat, lng: target.pickup.lng })
+        const initNeeds = defaultNeedsForCase(target.type, target.severity)
+        setNeeds(initNeeds)
+        void runRecommend(target.id, { lat: target.pickup.lat, lng: target.pickup.lng }, target.type, target.severity, initNeeds, 3)
+      } else {
+        void runRecommend(undefined, BENGALURU_DEFAULT, 'cardiac', 'critical', ['ICU', 'CARDIAC'], 3)
+      }
+    }).catch(() => {
+      void runRecommend(undefined, BENGALURU_DEFAULT, 'cardiac', 'critical', ['ICU', 'CARDIAC'], 3)
+    })
+
+    void api.listHospitals().then(setHospitals).catch(() => undefined)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const selectedCase = useMemo(
+    () => cases.find((c) => c.id === selectedCaseId) || null,
+    [cases, selectedCaseId],
+  )
+
+  const runRecommend = async (
+    caseId: string | undefined,
+    origin: LatLng,
+    emergencyType?: string,
+    severity?: 'critical' | 'high' | 'medium',
+    selectedNeeds: HospitalNeed[] = needs,
+    alts: number = maxAlternatives,
+  ) => {
+    setLoading(true)
+    setError(null)
+    setPreAlertStatus(null)
+    setPlaying(false)
+    cancelAnimationFrame(rafRef.current)
+    const t0 = performance.now()
+    try {
+      const data = await api.recommendHospitalWithRoute({
+        caseId,
+        pickup: origin,
+        emergencyType,
+        severity,
+        needs: selectedNeeds,
+        maxAlternatives: alts,
+      })
+      setRoundTripMs(Math.round(performance.now() - t0))
+      setResult(data)
+      setActiveRoute({
+        label: data.recommended.name,
+        hospitalId: data.recommended.hospitalId,
+        lat: data.recommended.lat,
+        lng: data.recommended.lng,
+        distanceKm: data.route.distanceKm,
+        etaMin: data.route.etaMin,
+        polyline: data.route.polyline,
+      })
+      setProgress(1)
+      setFitNonce((n) => n + 1)
+    } catch (err: any) {
+      setError(err?.message || 'Could not compute hospital recommendation.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleSelectCase = (id: string) => {
+    setSelectedCaseId(id)
+    const found = cases.find((c) => c.id === id)
+    if (!found) return
+    const nextPickup = { lat: found.pickup.lat, lng: found.pickup.lng }
+    const nextNeeds = defaultNeedsForCase(found.type, found.severity)
+    setPickup(nextPickup)
+    setNeeds(nextNeeds)
+    void runRecommend(found.id, nextPickup, found.type, found.severity, nextNeeds, maxAlternatives)
+  }
+
+  const handleShowAlternativeRoute = async (alt: HospitalRecommendationResult['alternatives'][number]) => {
+    if (!alt.lat || !alt.lng) {
+      const dirMatch = hospitals.find((h) => h.id === alt.hospitalId || h.name === alt.name)
+      if (!dirMatch) return
+      alt = { ...alt, lat: dirMatch.lat, lng: dirMatch.lng }
+    }
+    try {
+      const route = await api.getAmbulanceRoute(pickup, { lat: alt.lat!, lng: alt.lng! })
+      setPlaying(false)
+      cancelAnimationFrame(rafRef.current)
+      setActiveRoute({
+        label: alt.name,
+        hospitalId: alt.hospitalId,
+        lat: alt.lat!,
+        lng: alt.lng!,
+        distanceKm: route.distanceKm,
+        etaMin: route.durationMin,
+        polyline: route.geometry.map((p) => [p.lat, p.lng]),
+      })
+      setProgress(1)
+      setFitNonce((n) => n + 1)
+    } catch {
+      /* keep current route */
+    }
+  }
+
+  const handleSendPreAlert = async () => {
+    if (!selectedCase || !result) return
+    setPreAlertStatus('Sending pre-alert...')
+    try {
+      await api.createHospitalPreAlert({
+        caseCode: selectedCase.id,
+        emergencyType: selectedCase.type,
+        severity: selectedCase.severity,
+        patientName: selectedCase.reporterName,
+        patientPhone: selectedCase.reporterPhone,
+        description: selectedCase.description,
+        pickupAddress: selectedCase.pickup.address,
+        pickupLat: selectedCase.pickup.lat,
+        pickupLng: selectedCase.pickup.lng,
+        ambulanceLabel: selectedCase.ambulance?.label || 'Assigned ambulance',
+        ambulanceVehicleNumber: selectedCase.ambulance?.vehicleNumber,
+        ambulanceId: selectedCase.ambulance?.id,
+        hospitalName: result.recommended.name,
+        etaMinutes: Math.round(result.recommended.etaMin),
+      })
+      setPreAlertStatus(`Pre-alert sent to ${result.recommended.name}`)
+    } catch (err: any) {
+      setPreAlertStatus(err?.message || 'Failed to send pre-alert')
+    }
+  }
+
+  const activePolyline = activeRoute?.polyline || []
+  const { cum, total } = useMemo(() => buildCumulativeDistances(activePolyline), [activePolyline])
+  const previewDurationMs = useMemo(
+    () => Math.min(20000, Math.max(6000, (total / 1000) * 2500)),
+    [total],
+  )
+
+  useEffect(() => {
+    if (!playing || reduceMotion || activePolyline.length < 2) {
+      cancelAnimationFrame(rafRef.current)
+      return
+    }
+    lastFrameRef.current = performance.now()
+    const tick = (now: number) => {
+      const dt = now - lastFrameRef.current
+      lastFrameRef.current = now
+      setProgress((prev) => {
+        const next = prev + (dt * speed) / previewDurationMs
+        if (next >= 1) {
+          setPlaying(false)
+          return 1
+        }
+        return next
+      })
+      rafRef.current = requestAnimationFrame(tick)
+    }
+    rafRef.current = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafRef.current)
+  }, [playing, speed, reduceMotion, previewDurationMs, activePolyline.length])
+
+  const startOrTogglePlay = () => {
+    if (activePolyline.length < 2) return
+    if (reduceMotion) {
+      setProgress(1)
+      setPlaying(false)
+      showToast('Animation is off (Reduce motion), so the full route is shown.')
+      return
+    }
+    if (playing) {
+      setPlaying(false)
+    } else {
+      if (progress >= 1) setProgress(0)
+      setPlaying(true)
+    }
+  }
+
+  const replayPreview = () => {
+    if (activePolyline.length < 2) return
+    if (reduceMotion) {
+      setProgress(1)
+      setPlaying(false)
+      showToast('Animation is off (Reduce motion), so the full route is shown.')
+      return
+    }
+    setProgress(0)
+    setPlaying(true)
+  }
+
+  const toggleNeed = (id: HospitalNeed) => {
+    setNeeds((prev) => (prev.includes(id) ? prev.filter((n) => n !== id) : [...prev, id]))
+  }
+
+  const interp = interpolateAlongRoad(activePolyline, cum, total, progress)
+  const coveredPolyline = useMemo(() => {
+    if (!interp || activePolyline.length < 2) return []
+    return activePolyline.slice(0, interp.idx + 1).concat([interp.pos])
+  }, [activePolyline, interp])
+
+  const totalKm = total > 0 ? total / 1000 : activeRoute?.distanceKm || 0
+  const coveredKm = (totalKm * progress).toFixed(2)
+
+  return (
+    <ControlShell
+      title="Hospital Routing & Recommendation"
+      subtitle="OpenStreetMap Road Routing (A*), Required Capabilities & Shortest-Path Hospital Ranking"
+    >
+      <div className={`hr-shell ${theme} ${reduceMotion ? 'reduce-motion' : ''}`}>
+        <div className="hr-topbar">
+          <div className="hr-case-picker">
+            <label htmlFor="hr-case-select">Active Emergency Case</label>
+            <select
+              id="hr-case-select"
+              className="hr-case-select"
+              value={selectedCaseId}
+              onChange={(e) => handleSelectCase(e.target.value)}
+            >
+              {cases.length === 0 && <option value="">Demo Bengaluru Pickup (12.9716, 77.5946)</option>}
+              {cases.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.id} · {c.type.toUpperCase()} ({c.severity}) — {c.reporterName} [{c.status}]
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="hr-toolbar-actions">
+            <span className="hr-pill amber">DEMO DATA · NOT REAL HOSPITAL AVAILABILITY</span>
+            <span className="hr-pill purple">Engine: {result?.source || 'python_astar'}</span>
+            <button
+              type="button"
+              className={`hr-top-btn ${reduceMotion ? 'active' : ''}`}
+              aria-pressed={reduceMotion}
+              onClick={toggleReduceMotion}
+            >
+              {reduceMotion ? '✓ Reduce motion' : 'Reduce motion'}
+            </button>
+            <button type="button" className="hr-top-btn" onClick={() => setShowAbout(true)}>
+              ⓘ About
+            </button>
+            <button type="button" className="hr-top-btn" onClick={toggleTheme}>
+              {theme === 'light' ? '🌙 Dark mode' : '☀️ Light mode'}
+            </button>
+          </div>
+        </div>
+
+        <div className="hr-grid">
+          {/* LEFT: Capabilities */}
+          <div className="hr-card">
+            <div className="hr-section-label">Required Capabilities (Optional)</div>
+            <div className="hr-cap-list">
+              {CAPABILITY_OPTIONS.map((cap) => {
+                const active = needs.includes(cap.id)
+                return (
+                  <button
+                    key={cap.id}
+                    type="button"
+                    className={`hr-cap-item ${active ? 'active' : ''}`}
+                    onClick={() => toggleNeed(cap.id)}
+                  >
+                    <span className="hr-cap-left">
+                      <span className="hr-cap-check">{active ? '✓' : ''}</span>
+                      <span>{cap.label}</span>
+                    </span>
+                    <span className="hr-cap-code">{cap.id}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="hr-alt-row">
+              <span>Alternatives to show</span>
+              <select
+                className="hr-alt-select"
+                value={maxAlternatives}
+                onChange={(e) => setMaxAlternatives(Number(e.target.value))}
+              >
+                <option value={1}>1</option>
+                <option value={2}>2</option>
+                <option value={3}>3</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              className="hr-btn-purple"
+              disabled={loading}
+              onClick={() =>
+                void runRecommend(
+                  selectedCase?.id,
+                  pickup,
+                  selectedCase?.type,
+                  selectedCase?.severity,
+                  needs,
+                  maxAlternatives,
+                )
+              }
+            >
+              {loading ? 'Calculating shortest path...' : '⇄ Find hospital & route'}
+            </button>
+
+            <button
+              type="button"
+              className="hr-btn-ghost"
+              onClick={() => {
+                const resetNeeds = defaultNeedsForCase(selectedCase?.type, selectedCase?.severity)
+                setNeeds(resetNeeds)
+                const basePickup = selectedCase ? { lat: selectedCase.pickup.lat, lng: selectedCase.pickup.lng } : BENGALURU_DEFAULT
+                setPickup(basePickup)
+                void runRecommend(selectedCase?.id, basePickup, selectedCase?.type, selectedCase?.severity, resetNeeds, maxAlternatives)
+              }}
+            >
+              Reset to case defaults
+            </button>
+          </div>
+
+          {/* CENTER: Map + Smooth 60fps Route Preview */}
+          <div className={`hr-card hr-map-card ${isFullscreen ? 'fullscreen' : ''}`}>
+            <div className="hr-map-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span className="hr-section-label">Bengaluru Road Map</span>
+                <span className="hr-pill">DEMO DATA · ESTIMATED ETA</span>
+              </div>
+              <div className="hr-map-tools">
+                <button
+                  type="button"
+                  className={`hr-tool-btn ${showHospitals ? 'active' : ''}`}
+                  onClick={() => setShowHospitals((v) => !v)}
+                >
+                  Hospitals
+                </button>
+                <button type="button" className="hr-tool-btn" onClick={() => setFitNonce((n) => n + 1)}>
+                  Fit route
+                </button>
+                <button type="button" className="hr-tool-btn" onClick={() => setRecentreNonce((n) => n + 1)}>
+                  Recentre
+                </button>
+                <button
+                  type="button"
+                  className={`hr-tool-btn ${isFullscreen ? 'active' : ''}`}
+                  title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen map'}
+                  onClick={() => setIsFullscreen((v) => !v)}
+                >
+                  {isFullscreen ? '✕ Exit' : '⛶'}
+                </button>
+              </div>
+            </div>
+
+            <div className="hr-map-wrap">
+              {motionNotice && <div className="hr-motion-toast">{motionNotice}</div>}
+              <MapContainer center={[pickup.lat, pickup.lng]} zoom={13} style={{ height: '100%', width: '100%' }}>
+                <TileLayer
+                  attribution="&copy; OpenStreetMap contributors"
+                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                />
+                <MapController
+                  polyline={activePolyline}
+                  center={pickup}
+                  fitNonce={fitNonce}
+                  recentreNonce={recentreNonce}
+                  isFullscreen={isFullscreen}
+                  reduceMotion={reduceMotion}
+                  onPickPoint={(pt) => {
+                    setPickup(pt)
+                    void runRecommend(selectedCase?.id, pt, selectedCase?.type, selectedCase?.severity, needs, maxAlternatives)
+                  }}
+                />
+
+                {/* Pickup Pin */}
+                <Marker position={[pickup.lat, pickup.lng]} icon={pickupPinIcon} zIndexOffset={800}>
+                  <Popup>
+                    <strong>Pickup Location</strong>
+                    <br />
+                    {pickup.lat.toFixed(5)}, {pickup.lng.toFixed(5)}
+                  </Popup>
+                </Marker>
+
+                {/* Background Directory Hospitals */}
+                {showHospitals &&
+                  hospitals
+                    .filter((h) => h.id !== activeRoute?.hospitalId && h.name !== activeRoute?.label)
+                    .slice(0, 60)
+                    .map((h) => (
+                      <Marker key={h.id} position={[h.lat, h.lng]} icon={hospitalBgIcon} zIndexOffset={200}>
+                        <Popup>
+                          <strong>{h.name}</strong>
+                          <br />
+                          Status: {h.capacityStatus}
+                        </Popup>
+                      </Marker>
+                    ))}
+
+                {/* Highlighted Destination Hospital Pin (Clearly Visible!) */}
+                {activeRoute && (
+                  <Marker
+                    position={[activeRoute.lat, activeRoute.lng]}
+                    icon={hospitalDestIcon}
+                    zIndexOffset={1000}
+                  >
+                    <Tooltip permanent direction="top" offset={[0, -22]}>
+                      Recommended: {activeRoute.label}
+                    </Tooltip>
+                    <Popup>
+                      <strong>{activeRoute.label}</strong>
+                      <br />
+                      Status: Recommended Destination
+                      <br />
+                      {activeRoute.etaMin} min ETA · {activeRoute.distanceKm} km
+                    </Popup>
+                  </Marker>
+                )}
+
+                {/* 3-Layer Route Line: Glow Halo + Main Purple Road + Covered Travelled Highlight */}
+                {activePolyline.length >= 2 && (
+                  <>
+                    <Polyline
+                      positions={activePolyline}
+                      pathOptions={{ color: '#8b5cf6', weight: 12, opacity: 0.25, lineCap: 'round' }}
+                    />
+                    <Polyline
+                      positions={activePolyline}
+                      pathOptions={{ color: '#7c3aed', weight: 5, opacity: 0.95, lineCap: 'round', lineJoin: 'round' }}
+                    />
+                    {coveredPolyline.length >= 2 && (
+                      <Polyline
+                        positions={coveredPolyline}
+                        pathOptions={{ color: '#ddd6fe', weight: 4, opacity: 1, lineCap: 'round' }}
+                      />
+                    )}
+                  </>
+                )}
+
+                {/* Clearly Visible Travelling Ambulance Marker */}
+                {interp && (
+                  <Marker position={interp.pos} icon={ambulanceMovingIcon} zIndexOffset={1200}>
+                    <Tooltip direction="top" offset={[0, -22]}>
+                      {selectedCase?.ambulance?.label || 'Route Preview Unit'} ({Math.round(progress * 100)}%)
+                    </Tooltip>
+                    <Popup>
+                      <strong>{selectedCase?.ambulance?.label || 'Route Preview'}</strong>
+                      {selectedCase?.ambulance?.vehicleNumber ? (
+                        <>
+                          <br />
+                          Reg: {selectedCase.ambulance.vehicleNumber}
+                        </>
+                      ) : null}
+                      <br />
+                      Status: {selectedCase ? selectedCase.status.replace(/_/g, ' ') : 'Preview'}
+                      <br />
+                      Telemetry: Simulated route preview ({Math.round(progress * 100)}%)
+                    </Popup>
+                  </Marker>
+                )}
+              </MapContainer>
+
+              {activeRoute && activePolyline.length >= 2 && (
+                <div className="hr-scrubber">
+                  <div className="hr-scrubber-top">
+                    <span>
+                      <strong>ROUTE PREVIEW</strong> · 🚑 → 🏥 {activeRoute.label}
+                    </span>
+                    <span>
+                      {Math.round(progress * 100)}% of route · {coveredKm} of {totalKm.toFixed(2)} km
+                    </span>
+                  </div>
+                  <div className="hr-scrubber-controls">
+                    <button
+                      type="button"
+                      className="hr-scrubber-btn"
+                      aria-label={playing ? 'Pause route preview' : 'Play route preview'}
+                      onClick={startOrTogglePlay}
+                    >
+                      {playing ? '⏸' : '▶'}
+                    </button>
+                    <button
+                      type="button"
+                      className="hr-scrubber-btn"
+                      aria-label="Replay route preview"
+                      onClick={replayPreview}
+                    >
+                      ↺
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      value={Math.round(progress * 1000)}
+                      onChange={(e) => {
+                        setPlaying(false)
+                        setProgress(Number(e.target.value) / 1000)
+                      }}
+                      className="hr-scrubber-slider"
+                    />
+                    <button
+                      type="button"
+                      className="hr-tool-btn"
+                      onClick={() => setSpeed((s) => (s === 1 ? 2 : s === 2 ? 4 : 1))}
+                    >
+                      {speed}x
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div style={{ fontSize: '0.74rem', color: 'var(--hr-muted)' }}>
+              Click anywhere on the map to test another pickup coordinate, or press ▶ / ↺ to watch the ambulance travel along the road.
+            </div>
+          </div>
+
+          {/* RIGHT: Recommendation & Alternatives */}
+          <div className="hr-card hr-card-rec">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '1.05rem', fontWeight: 700 }}>Recommendation</span>
+            </div>
+
+            {error && (
+              <div style={{ padding: '10px', borderRadius: '10px', background: 'rgba(239,68,68,0.14)', color: '#ef4444', fontSize: '0.82rem' }}>
+                {error}
+              </div>
+            )}
+
+            {result?.recommended.bedDataStale && (
+              <div className="hr-stale-banner">
+                ⚠ <strong>Bed data may be out of date.</strong> Hospital bed counts may be outdated (older than 60 minutes).
+              </div>
+            )}
+
+            {result && (
+              <>
+                <div className="hr-rec-box">
+                  <div className="hr-rec-tag">RECOMMENDED</div>
+                  <div className="hr-rec-title">{result.recommended.name}</div>
+                  <div className="hr-metrics">
+                    <div>
+                      <div className="hr-metric-val">{result.recommended.etaMin} min</div>
+                      <div className="hr-metric-sub">Estimated ETA</div>
+                    </div>
+                    <div>
+                      <div className="hr-metric-val">{result.recommended.distanceKm} km</div>
+                      <div className="hr-metric-sub">Road distance</div>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--hr-subtle)' }}>{result.recommended.reason}</div>
+                  <div className="hr-badges">
+                    <span className="hr-pill">DEMO DATA</span>
+                    {result.recommended.bedDataStale && <span className="hr-pill amber">BED DATA MAY BE STALE</span>}
+                  </div>
+
+                  {selectedCase && (
+                    <button
+                      type="button"
+                      className="hr-btn-purple"
+                      style={{ marginTop: '6px' }}
+                      onClick={() => void handleSendPreAlert()}
+                    >
+                      Send Hospital Pre-Alert for {selectedCase.id}
+                    </button>
+                  )}
+                  {preAlertStatus && (
+                    <div style={{ fontSize: '0.78rem', color: '#10b981', fontWeight: 700 }}>{preAlertStatus}</div>
+                  )}
+                </div>
+
+                {activeRoute && activeRoute.label !== result.recommended.name && (
+                  <button
+                    type="button"
+                    className="hr-btn-ghost"
+                    onClick={() => {
+                      setActiveRoute({
+                        label: result.recommended.name,
+                        hospitalId: result.recommended.hospitalId,
+                        lat: result.recommended.lat,
+                        lng: result.recommended.lng,
+                        distanceKm: result.route.distanceKm,
+                        etaMin: result.route.etaMin,
+                        polyline: result.route.polyline,
+                      })
+                      setProgress(1)
+                      setFitNonce((n) => n + 1)
+                    }}
+                  >
+                    Show recommended route again
+                  </button>
+                )}
+
+                <div className="hr-section-label">Alternatives ({result.alternatives.length})</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto' }}>
+                  {result.alternatives.map((alt) => (
+                    <div key={alt.hospitalId} className="hr-alt-card">
+                      <div className="hr-alt-head">
+                        <span className="hr-alt-name">{alt.name}</span>
+                        <span className="hr-alt-meta">
+                          {alt.etaMin} min · {alt.distanceKm} km
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '0.76rem', color: 'var(--hr-muted)' }}>{alt.reason}</div>
+                      <button
+                        type="button"
+                        className="hr-tool-btn"
+                        style={{ alignSelf: 'flex-start' }}
+                        onClick={() => void handleShowAlternativeRoute(alt)}
+                      >
+                        Show route
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="hr-footer-bar">
+          <span>
+            DEMO DATA · Estimated ETA at {result?.assumptions?.average_speed_kmh ?? 35} km/h · live traffic: no · routing:{' '}
+            {result?.source || 'python_astar'}
+          </span>
+          <span>
+            {roundTripMs !== null
+              ? `Last request: POST /routing/recommend-hospital → 200 · ${roundTripMs} ms`
+              : 'Ready'}
+          </span>
+        </div>
+
+        {showAbout && (
+          <div className="hr-about-backdrop" onClick={() => setShowAbout(false)}>
+            <div className="hr-about-modal" onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: '1.05rem' }}>About Hospital Routing &amp; Recommendation</strong>
+                <button type="button" className="hr-tool-btn" onClick={() => setShowAbout(false)}>
+                  ✕
+                </button>
+              </div>
+              <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--hr-subtle)', lineHeight: 1.5 }}>
+                This module computes road-network shortest paths using <strong>A*</strong> on the Bengaluru OpenStreetMap
+                graph (with automatic <strong>OSRM road fallback</strong> for coordinates outside the local graph box) and
+                ranks hospitals by required medical capabilities, operational status, bed telemetry freshness, and estimated
+                travel time.
+              </p>
+              <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--hr-muted)', lineHeight: 1.45 }}>
+                <strong>Assumptions:</strong> ETAs are estimated from road distance and assumed average speed without live
+                traffic. Hospital capacity values are demo data.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+    </ControlShell>
+  )
+}

@@ -55,12 +55,10 @@ describe('Phase 7: Socket.IO Real-Time Gateway', () => {
     await closeTestPool()
   })
 
-  it('Rejects socket connection with an invalid token', async () => {
-    // Note: an empty token is intentionally allowed (demo control-room access, see realtime/socket.ts),
-    // so a malformed/invalid token is what must be rejected.
+  it('Rejects unauthenticated socket connection', async () => {
     const socket = Client(`http://localhost:${serverPort}`, {
       autoConnect: false,
-      auth: { token: 'not-a-valid-jwt' },
+      auth: { token: '' },
     })
 
     const connectError = await new Promise<string>((resolve) => {

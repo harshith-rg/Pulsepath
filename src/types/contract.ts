@@ -54,35 +54,18 @@ export interface AssignedAmbulance {
   vehicleNumber: string
   driverFirstName: string
   isTest?: boolean // true for demo/test units
+  /** last known position (sent by the backend when available) */
   lat?: number
   lng?: number
-  lastLocationAt?: string
 }
 
 export interface StatusEvent {
   status: CaseStatus
   at: string // ISO 8601
-  note?: string
-}
-
-export interface RouteSegment {
-  origin: LatLng
-  destination: LatLng
-  distanceKm: number
-  durationMin: number
-  polyline: [number, number][]
-  source: 'python_astar' | 'haversine_estimate' | 'co_located_estimate' | 'python' | 'graph' | 'haversine' | 'haversine_fallback' | 'osrm' | 'ors' | string
-  isRoadRoute?: boolean
-  assumptions?: {
-    averageSpeedKmh: number
-    liveTraffic: boolean
-    routingAlgorithm: string
-  }
 }
 
 export interface EmergencyCase {
   id: string // server-generated, e.g. "EMG-2026-0001"
-  caseCode?: string
   type: EmergencyTypeId
   severity: Severity
   reporterName: string
@@ -94,11 +77,6 @@ export interface EmergencyCase {
   hospital?: Hospital
   hospitalReason?: string // why this hospital was recommended
   etaMinutes?: number // ESTIMATE only — no live traffic
-  routePolyline?: [number, number][]
-  routeDistanceKm?: number
-  etaSource?: string
-  routeA?: RouteSegment | null
-  routeB?: RouteSegment | null
   createdAt: string
   history: StatusEvent[]
   cancelReason?: string
@@ -148,99 +126,3 @@ export const ACTIVE_STATUSES: CaseStatus[] = [
   'reached_patient',
   'heading_to_hospital',
 ]
-
-export interface EventPayloads {
-  'dispatch:offered': {
-    attemptId: string
-    caseId: string
-    ambulanceId: string
-    expiresAt: string
-    pickup: LatLng
-    emergencyType: string
-    severity: string
-    etaMinutes: number
-  }
-  'dispatch:accepted': {
-    attemptId: string
-    caseId: string
-    ambulanceId: string
-    driverId?: string
-  }
-  'dispatch:rejected': {
-    attemptId: string
-    caseId: string
-    ambulanceId: string
-    reason?: string
-  }
-  'dispatch:timeout': {
-    attemptId: string
-    caseId: string
-    ambulanceId: string
-  }
-  'dispatch:reassigned': {
-    caseId: string
-    newAmbulanceId: string
-  }
-  'case:created': {
-    caseId: string
-    emergency: EmergencyCase
-  }
-  'case:status': {
-    caseId: string
-    status: CaseStatus
-    changedBy?: string | null
-    note?: string
-    timestamp: string
-  }
-  'alert:new': {
-    id: string
-    type: 'dispatch' | 'hospital' | 'system' | 'no_ambulance' | 'emergency_reported'
-    message: string
-    emergencyId?: string | null
-    targetRole?: Role | null
-    hospitalId?: string | null
-    createdAt: string
-  }
-  'ambulance:location': {
-    ambulanceId: string
-    lat: number
-    lng: number
-    heading?: number | null
-    speedKmh?: number | null
-    timestamp: string
-    isStale: boolean
-    simulated: boolean
-  }
-  'call:incoming': {
-    callSessionId: string
-    direction: 'inbound_caller' | 'outbound_driver'
-    fromNumber: string
-    toNumber: string
-    callerName?: string | null
-    emergencyId?: string | null
-    ambulanceId?: string | null
-    simulated: boolean
-    prompt?: string
-  }
-  'call:transcript': { callSessionId: string; speaker: 'caller' | 'ai'; text: string; slots?: Record<string, unknown> }
-  'call:updated': {
-    callSessionId: string
-    status: 'ringing' | 'in_progress' | 'completed' | 'missed' | 'failed'
-    answeredBy?: string | null
-    dtmfInput?: string | null
-  }
-  'call:ended': {
-    callSessionId: string
-    status: 'completed' | 'missed' | 'failed'
-    endReason?: string | null
-  }
-  'hospital:incoming': {
-    hospitalId: string
-    caseId: string
-    ambulanceId: string
-    etaMinutes: number
-    emergencyType: string
-    severity: string
-  }
-}
-

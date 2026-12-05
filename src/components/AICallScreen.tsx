@@ -63,6 +63,7 @@ export default function AICallScreen() {
   const [speaking, setSpeaking] = useState(false)
   const [muted, setMuted] = useState(false)
   const [silentPrompts, setSilentPrompts] = useState(0)
+  const [registering, setRegistering] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<AICallFinalize | null>(null)
   const [slots, setSlots] = useState<AICallSlots>({})
@@ -73,6 +74,7 @@ export default function AICallScreen() {
   const [position, setPosition] = useState<Position | null>(null)
   const [locStatus, setLocStatus] = useState<LocStatus>('detecting')
   const sendingRef = useRef(false)
+  const [sending, setSending] = useState(false)
 
   const addCaption = useCallback((speaker: Caption['speaker'], text: string) => {
     setCaptions((old) => [...old, { speaker, text, at: new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) }])
@@ -214,6 +216,7 @@ export default function AICallScreen() {
     if ((!text && !silent) || !sessionId || sendingRef.current || phase !== 'active') return
     if (!silent) stopAgentSpeech()
     sendingRef.current = true
+    setSending(true)
     if (!silent) {
       setInput('')
       setSilentPrompts(0)
@@ -227,6 +230,9 @@ export default function AICallScreen() {
       if (turn.done || hasCoreEmergencyDetails(turn.slots)) {
         recognition.current?.stop()
         setListening(false)
+        // Show progress straight away instead of a silent pause while the report is registered.
+        setRegistering(true)
+        addCaption('AI', 'I have all the details. Registering your emergency report now…')
         const final = await api.finalizeAICall(sessionId, true)
         setResult(final)
         setPhase('finalized')
@@ -240,6 +246,8 @@ export default function AICallScreen() {
       setError(e instanceof Error ? e.message : 'The AI assistant could not process that response.')
     } finally {
       sendingRef.current = false
+      setSending(false)
+      setRegistering(false)
     }
   }
 
@@ -311,6 +319,7 @@ export default function AICallScreen() {
       try {
         recognition.current?.stop()
         setListening(false)
+        setRegistering(true)
         const final = await api.finalizeAICall(sessionId, true)
         setResult(final)
         setPhase('finalized')
@@ -318,6 +327,8 @@ export default function AICallScreen() {
         speak(final.agentClosingMessage)
       } catch (e) {
         setError(e instanceof Error ? e.message : 'The emergency report could not be registered.')
+      } finally {
+        setRegistering(false)
       }
       return
     }
@@ -338,6 +349,7 @@ export default function AICallScreen() {
 
   return (
     <main className="ai-call-page">
+      <Link to="/" className="ai-call-back">← Back to AidFlow</Link>
       <div className="ai-call-heading">
         <span className="ai-call-eyebrow">AIDFLOW · AI EMERGENCY HELPLINE</span>
         <h1>Talk to our AI assistant</h1>
@@ -346,7 +358,6 @@ export default function AICallScreen() {
       <div className={`ai-call-wrap ${isLive ? 'is-live' : ''}`}>
         {phase === 'ready' || phase === 'ringing' || phase === 'error' ? (
           <section className="ai-dial-card">
-            <Link to="/" className="ai-call-back">← Back to AidFlow</Link>
             <div className="ai-demo-tag"><span/> SIMULATED CALL ONLY</div>
             <div className="ai-phone-icon">☎</div>
             <div className="ai-dial-label">DEMO HELPLINE NUMBER</div>
@@ -362,7 +373,6 @@ export default function AICallScreen() {
           </section>
         ) : phase === 'finalized' && result ? (
           <section className="ai-final-card">
-            <Link to="/" className="ai-call-back">← Back to AidFlow</Link>
             <div className="ai-success-icon">✓</div>
             <span className="ai-call-eyebrow">DEMO EMERGENCY REGISTERED</span>
             <h2>{result.caseCode}</h2>
@@ -379,7 +389,6 @@ export default function AICallScreen() {
         ) : (
           <div className="ai-live-layout">
           <section className="ai-active-card">
-            <Link to="/" className="ai-call-back">← Back to AidFlow</Link>
             <div className="ai-active-top">
               <div><span className="ai-live-dot"/> SIMULATED CALL IN PROGRESS</div>
               <span>{DEMO_NUMBER}</span>
@@ -399,7 +408,7 @@ export default function AICallScreen() {
                 <div className="ai-context-grid">
                   {SPECIAL_CONTEXT_OPTIONS.map((option) => (
                     <button key={option.label} type="button" className={`ai-context-option context-${option.color}`}
-                      disabled={sendingRef.current} onClick={() => void sendTurn(option.label)}>
+                      disabled={sending} onClick={() => void sendTurn(option.label)}>
                       <span className="ai-context-number">{SPECIAL_CONTEXT_OPTIONS.indexOf(option) + 1}</span>
                       <span className="ai-context-emoji">{option.icon}</span>
                       <span className="ai-context-label">{option.label}</span>
@@ -414,11 +423,12 @@ export default function AICallScreen() {
               <button type="button" className={`ai-control ${listening?'selected':''}`} onClick={listening?()=>recognition.current?.stop():startListening}><span>🎙</span>{listening?'Stop listening':'Speak answer'}</button>
               <button type="button" className="ai-control ai-end-control" onClick={hangUp}><span>✕</span>End call</button>
             </div>
-            {!choosingContext && <form className="ai-text-entry" onSubmit={e=>{e.preventDefault();stopAgentSpeech();void sendTurn(input)}}>
-              <input value={input} onChange={e=>setInput(e.target.value)} placeholder="Or type your answer here…" aria-label="Type your answer"/>
+            {<form className="ai-text-entry" onSubmit={e=>{e.preventDefault();stopAgentSpeech();void sendTurn(input)}}>
+              <input value={input} onChange={e=>setInput(e.target.value)} placeholder={choosingContext ? 'Or type your choice, e.g. "fire" or a number 1-11…' : 'Or type your answer here…'} aria-label="Type your answer"/>
               <button type="submit" disabled={!input.trim()}>Send</button>
             </form>}
             {error && <p className="ai-call-error" role="alert">{error}</p>}
+            {registering && <p className="ai-registering" role="status" style={{margin:'10px 0',fontWeight:700,color:'#fbbf24'}}>⏳ All details received. Registering your emergency…</p>}
             <div className="ai-collected"><span>Emergency details collected</span><small>{collectedCoreDetails} / 7 key details</small></div>
             <div className="ai-progress"><i style={{width:`${collectedCoreDetails * (100 / 7)}%`}}/></div>
             <p className="ai-accessibility-inline">Speak or type at any time, including while the AI is announcing categories. Finalized speech is submitted immediately and interrupts the announcement. This is a simulated demo and does not contact emergency services.</p>
