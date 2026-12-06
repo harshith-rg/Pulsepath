@@ -126,6 +126,26 @@ export default function DriverResponse() {
       : new Date(a.offeredAt).getTime() - new Date(b.offeredAt).getTime())
   }, [visibleRecords, filter, query, sortNewest])
 
+  const [busyAttemptId, setBusyAttemptId] = useState<string | null>(null)
+  const [actionError, setActionError] = useState('')
+
+  const handleRespond = async (attemptId: string, action: 'accept' | 'reject') => {
+    setBusyAttemptId(attemptId)
+    setActionError('')
+    try {
+      if (action === 'accept') {
+        await api.acceptDispatch(attemptId)
+      } else {
+        await api.rejectDispatch(attemptId, 'Rejected by driver from Control Room')
+      }
+      await refresh()
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : `Failed to ${action} offer.`)
+    } finally {
+      setBusyAttemptId(null)
+    }
+  }
+
   const counts = useMemo(() => ({
     total: visibleRecords.length,
     notDispatched: visibleRecords.filter((r) => r.status === 'not_dispatched').length,
@@ -183,6 +203,7 @@ export default function DriverResponse() {
           </select>
           <button className="dr-sort" onClick={() => setSortNewest((v) => !v)}>Sort: {sortNewest ? 'Newest first' : 'Oldest first'}</button>
         </div>
+        {actionError && <p className="dr-error" role="alert">{actionError}</p>}
         <div className="dr-table-wrap">
           <table className="dr-table">
             <thead><tr>
@@ -207,7 +228,50 @@ export default function DriverResponse() {
                   <td className="dr-location">{r.location}</td>
                   <td><strong>Offer sent</strong><small>{formatTime(r.offeredAt)}</small></td>
                   <td><strong>Offer sent</strong><small>{r.expiresAt ? `Deadline: ${formatTime(r.expiresAt)}` : 'Offer record pending'}</small>{pending && <small className={remaining <= 10000 ? 'dr-urgent' : ''}>{remaining > 0 ? `${elapsedLabel(remaining)} remaining` : 'Deadline passed'}</small>}</td>
-                  <td><span className={`dr-status ${r.status}`}>{statusLabel(r.status)}</span>{r.demoReassigned && <small className="dr-reassigned">Ambulance reassigned after rejection</small>}{r.status === 'rejected' && r.rejectionReason && <small className="dr-reason">{r.rejectionReason}</small>}{r.status === 'timed_out' && <small>No response before deadline</small>}</td>
+                  <td>
+                    <span className={`dr-status ${r.status}`}>{statusLabel(r.status)}</span>
+                    {!r.isDemo && pending && (
+                      <div style={{ display: 'flex', gap: '6px', marginTop: '6px' }}>
+                        <button
+                          type="button"
+                          disabled={busyAttemptId === r.attemptId}
+                          onClick={() => void handleRespond(r.attemptId, 'accept')}
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: '6px',
+                            border: 'none',
+                            background: '#10b981',
+                            color: '#052e16',
+                            fontWeight: 700,
+                            fontSize: '12px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {busyAttemptId === r.attemptId ? '…' : 'Accept'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAttemptId === r.attemptId}
+                          onClick={() => void handleRespond(r.attemptId, 'reject')}
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: '6px',
+                            border: '1px solid rgba(239,68,68,0.45)',
+                            background: 'rgba(239,68,68,0.16)',
+                            color: '#fca5a5',
+                            fontWeight: 600,
+                            fontSize: '12px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                    {r.demoReassigned && <small className="dr-reassigned">Ambulance reassigned after rejection</small>}
+                    {r.status === 'rejected' && r.rejectionReason && <small className="dr-reason">{r.rejectionReason}</small>}
+                    {r.status === 'timed_out' && <small>No response before deadline</small>}
+                  </td>
                   <td>{duration}</td>
                 </tr>
               })}

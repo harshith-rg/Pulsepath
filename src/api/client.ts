@@ -398,15 +398,21 @@ const realApi: Api = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
-  acceptDispatch: (attemptId) =>
-    request<EmergencyCase>(`/dispatch/${encodeURIComponent(attemptId)}/accept`, {
-      method: 'POST',
-    }),
-  rejectDispatch: (attemptId, reason) =>
-    request<{ ok: boolean }>(`/dispatch/${encodeURIComponent(attemptId)}/reject`, {
+  acceptDispatch: (attemptId) => {
+    const path = getStoredToken()
+      ? `/dispatch/${encodeURIComponent(attemptId)}/accept`
+      : `/admin/dispatch-responses/${encodeURIComponent(attemptId)}/accept`
+    return request<EmergencyCase>(path, { method: 'POST' })
+  },
+  rejectDispatch: (attemptId, reason) => {
+    const path = getStoredToken()
+      ? `/dispatch/${encodeURIComponent(attemptId)}/reject`
+      : `/admin/dispatch-responses/${encodeURIComponent(attemptId)}/reject`
+    return request<{ ok: boolean }>(path, {
       method: 'POST',
       body: JSON.stringify({ reason }),
-    }),
+    })
+  },
 
   // Ambulances & Location
   listAmbulances: () => request<Ambulance[]>('/ambulances'),

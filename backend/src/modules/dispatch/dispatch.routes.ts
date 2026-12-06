@@ -41,6 +41,32 @@ dispatchRouter.post(
 )
 
 
+// Demo Control Room endpoints (no auth required for classroom prototype)
+dispatchRouter.post(
+  '/admin/dispatch-responses/:attemptId/accept',
+  async (req, res, next) => {
+    try {
+      const emergencyCase = await acceptAttempt(req.params.attemptId, null)
+      res.json(emergencyCase)
+    } catch (err) {
+      next(err)
+    }
+  }
+)
+
+dispatchRouter.post(
+  '/admin/dispatch-responses/:attemptId/reject',
+  validate({ body: rejectSchema }),
+  async (req, res, next) => {
+    try {
+      await rejectAttempt(req.params.attemptId, null, req.body?.reason)
+      res.json({ message: 'Offer rejected successfully' })
+    } catch (err) {
+      next(err)
+    }
+  }
+)
+
 // GET /admin/dispatch-responses: durable dispatch-offer monitor and response history.
 dispatchRouter.get(
   '/admin/dispatch-responses',

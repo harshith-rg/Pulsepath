@@ -22,6 +22,7 @@ const TOAST_DURATION_MS = 12000
 export default function AmbulanceAssignedToast() {
   const [toasts, setToasts] = useState<AssignedToastItem[]>([])
   const timers = useRef<Map<string, number>>(new Map())
+  const recentCaseTimestamps = useRef<Map<string, number>>(new Map())
 
   const dismiss = (id: string) => {
     const t = timers.current.get(id)
@@ -31,7 +32,21 @@ export default function AmbulanceAssignedToast() {
   }
 
   useEffect(() => {
-    const unsub = onSocketEvent('dispatch:accepted', async (payload) => {
+    const pushToast = (item: AssignedToastItem) => {
+      const now = Date.now()
+      const lastShown = recentCaseTimestamps.current.get(item.caseId) ?? 0
+      if (now - lastShown < 5000) return
+      recentCaseTimestamps.current.set(item.caseId, now)
+
+      setToasts((prev) => [item, ...prev].slice(0, 3))
+      const timer = window.setTimeout(() => {
+        timers.current.delete(item.id)
+        setToasts((prev) => prev.filter((entry) => entry.id !== item.id))
+      }, TOAST_DURATION_MS)
+      timers.current.set(item.id, timer)
+    }
+
+    const unsubAccepted = onSocketEvent('dispatch:accepted', async (payload) => {
       const id = `${payload.attemptId}-${Date.now()}`
 
       let ambulanceLabel = payload.ambulanceLabel || payload.ambulanceId
@@ -41,7 +56,6 @@ export default function AmbulanceAssignedToast() {
       let emergencyType = payload.emergencyType ?? null
       let severity = payload.severity ?? null
 
-      // Fallback enrichment from case details if any field is missing
       if (!payload.ambulanceLabel || (!driverName && !driverPhone)) {
         try {
           const detail = await api.getControlRoomCase(payload.caseId)
@@ -57,7 +71,7 @@ export default function AmbulanceAssignedToast() {
         }
       }
 
-      const item: AssignedToastItem = {
+      pushToast({
         id,
         caseId: payload.caseId,
         ambulanceId: payload.ambulanceId,
@@ -73,19 +87,39 @@ export default function AmbulanceAssignedToast() {
           minute: '2-digit',
           second: '2-digit',
         }),
+      })
+    })
+
+    const unsubStatus = onSocketEvent('case:status', async (payload) => {
+      if (payload.status !== 'assigned') return
+      try {
+        const detail = await api.getControlRoomCase(payload.caseId)
+        if (!detail.ambulance) return
+        pushToast({
+          id: `status-${payload.caseId}-${Date.now()}`,
+          caseId: payload.caseId,
+          ambulanceId: detail.ambulance.id,
+          ambulanceLabel: detail.ambulance.label || detail.ambulance.id,
+          vehicleNumber: detail.ambulance.vehicleNumber ?? null,
+          driverName: detail.ambulance.driverFirstName || 'Assigned Driver',
+          driverId: null,
+          driverPhone: null,
+          emergencyType: detail.type ?? null,
+          severity: detail.severity ?? null,
+          assignedAt: new Date().toLocaleTimeString('en-IN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+        })
+      } catch {
+        // Ignore if case detail lookup fails
       }
-
-      setToasts((prev) => [item, ...prev].slice(0, 3))
-
-      const timer = window.setTimeout(() => {
-        timers.current.delete(id)
-        setToasts((prev) => prev.filter((entry) => entry.id !== id))
-      }, TOAST_DURATION_MS)
-      timers.current.set(id, timer)
     })
 
     return () => {
-      unsub()
+      unsubAccepted()
+      unsubStatus()
       timers.current.forEach((t) => window.clearTimeout(t))
       timers.current.clear()
     }

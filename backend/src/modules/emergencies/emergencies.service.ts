@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg'
 import { pool, withTransaction } from '../../db/pool'
+import { emitToRoom } from '../../realtime/events'
 import {
   EMERGENCY_TYPES,
   type CaseStatus,
@@ -297,9 +298,18 @@ export async function assignEmergencyCase(
   ambulanceId: string,
   actor: ActorInfo
 ): Promise<EmergencyCase> {
-  return withTransaction(async (client) => {
+  let caseCode = ''
+  let emergencyType = ''
+  let severity = ''
+  let ambLabel = ''
+  let ambVehicleNumber: string | null = null
+  let driverId: string | null = null
+  let driverName: string | null = null
+  let driverPhone: string | null = null
+
+  const updated = await withTransaction(async (client) => {
     const caseRes = await client.query(
-      'SELECT id, case_code, status FROM emergencies WHERE case_code = $1 OR id::text = $1 FOR UPDATE',
+      'SELECT id, case_code, type, severity, status FROM emergencies WHERE case_code = $1 OR id::text = $1 FOR UPDATE',
       [caseCodeOrId]
     )
     if (caseRes.rows.length === 0) {
@@ -307,7 +317,12 @@ export async function assignEmergencyCase(
     }
 
     const ambRes = await client.query(
-      'SELECT id, status, label FROM ambulances WHERE id = $1 FOR UPDATE',
+      `SELECT a.id, a.status, a.label, a.vehicle_number, a.driver_id,
+              u.name as driver_name, u.phone as driver_phone
+       FROM ambulances a
+       LEFT JOIN users u ON a.driver_id = u.id
+       WHERE a.id = $1
+       FOR UPDATE OF a`,
       [ambulanceId]
     )
     if (ambRes.rows.length === 0) {
@@ -320,6 +335,14 @@ export async function assignEmergencyCase(
     }
 
     const emergency = caseRes.rows[0]
+    caseCode = emergency.case_code
+    emergencyType = emergency.type
+    severity = emergency.severity
+    ambLabel = amb.label
+    ambVehicleNumber = amb.vehicle_number || null
+    driverId = amb.driver_id || null
+    driverName = amb.driver_name || null
+    driverPhone = amb.driver_phone || null
 
     // Cancel any pending attempt for this case
     await client.query(
@@ -350,6 +373,30 @@ export async function assignEmergencyCase(
 
     return getEmergencyCase(emergency.case_code, actor, client)
   })
+
+  const acceptedPayload = {
+    attemptId: `manual-${caseCode}-${Date.now()}`,
+    caseId: caseCode,
+    ambulanceId,
+    ambulanceLabel: ambLabel,
+    vehicleNumber: ambVehicleNumber,
+    driverId: driverId || undefined,
+    driverName,
+    driverPhone,
+    emergencyType,
+    severity,
+  }
+  emitToRoom('role:admin', 'dispatch:accepted', acceptedPayload)
+  emitToRoom(`driver:${ambulanceId}`, 'dispatch:accepted', acceptedPayload)
+  emitToRoom(`case:${caseCode}`, 'dispatch:accepted', acceptedPayload)
+  emitToRoom('role:admin', 'case:status', {
+    caseId: caseCode,
+    status: 'assigned',
+    note: `Manually assigned ambulance ${ambLabel}`,
+    timestamp: new Date().toISOString(),
+  })
+
+  return updated
 }
 
 // Global hook for dispatch integration (implemented in Phase 5)
