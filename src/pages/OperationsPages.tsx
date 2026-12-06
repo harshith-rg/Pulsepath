@@ -66,15 +66,26 @@ export function LiveTracking() {
   useEffect(() => {
     void refresh()
     const socket = getSocket(null)
-    const onCreated = () => { void refresh() }
-    const onStatus = () => { void refresh() }
-    socket.on('case:created', onCreated)
-    socket.on('case:status', onStatus)
+    const onRefresh = () => { void refresh() }
+    socket.on('case:created', onRefresh)
+    socket.on('case:status', onRefresh)
+    socket.on('dispatch:offered', onRefresh)
+    socket.on('dispatch:accepted', onRefresh)
+    socket.on('dispatch:rejected', onRefresh)
+    socket.on('dispatch:timeout', onRefresh)
+    socket.on('dispatch:reassigned', onRefresh)
+    socket.on('hospital:incoming', onRefresh)
     socket.on('connect', refresh)
-    const timer = window.setInterval(() => { void refresh() }, 15000)
+    const timer = window.setInterval(() => { void refresh() }, 5000)
     return () => {
-      socket.off('case:created', onCreated)
-      socket.off('case:status', onStatus)
+      socket.off('case:created', onRefresh)
+      socket.off('case:status', onRefresh)
+      socket.off('dispatch:offered', onRefresh)
+      socket.off('dispatch:accepted', onRefresh)
+      socket.off('dispatch:rejected', onRefresh)
+      socket.off('dispatch:timeout', onRefresh)
+      socket.off('dispatch:reassigned', onRefresh)
+      socket.off('hospital:incoming', onRefresh)
       socket.off('connect', refresh)
       window.clearInterval(timer)
     }

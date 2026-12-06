@@ -17,7 +17,13 @@ export interface EventPayloads {
     attemptId: string
     caseId: string
     ambulanceId: string
+    ambulanceLabel?: string
+    vehicleNumber?: string | null
     driverId?: string
+    driverName?: string | null
+    driverPhone?: string | null
+    emergencyType?: string
+    severity?: string
   }
   'dispatch:rejected': {
     attemptId: string

@@ -11,7 +11,7 @@ const schema = z.object({
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   DATABASE_URL_TEST: z.string().min(1).default('postgresql://postgres:postgres@localhost:5432/aidflow_test'),
   CORS_ORIGIN: z.string().default('http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174'),
-  DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(20000),
+  DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   DISPATCH_RADIUS_KM: z.coerce.number().int().positive().default(50),
   DISPATCH_RETRY_MS: z.coerce.number().int().positive().default(30000),
   DISPATCH_MAX_RETRIES: z.coerce.number().int().positive().default(5),

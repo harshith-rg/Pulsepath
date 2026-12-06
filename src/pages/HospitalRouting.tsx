@@ -288,7 +288,7 @@ export default function HospitalRouting() {
         const pt = { lat: target.pickup.lat, lng: target.pickup.lng }
         setSelectedCaseId(target.id)
         updatePickupState(pt, target.pickup.address || target.id)
-        const initNeeds = defaultNeedsForCase(target.type, target.severity)
+        const initNeeds = defaultNeedsForCase(target.type, target.severity, target.description)
         setNeeds(initNeeds)
         void runRecommend(target.id, pt, target.type, target.severity, initNeeds, 3)
       } else {
@@ -308,7 +308,7 @@ export default function HospitalRouting() {
       if (!initialCaseId && payload?.emergency) {
         const incoming = payload.emergency
         const nextPickup = { lat: incoming.pickup.lat, lng: incoming.pickup.lng }
-        const nextNeeds = defaultNeedsForCase(incoming.type, incoming.severity)
+        const nextNeeds = defaultNeedsForCase(incoming.type, incoming.severity, incoming.description)
         setSelectedCaseId(incoming.id)
         setPickup(nextPickup)
         setNeeds(nextNeeds)
@@ -317,8 +317,12 @@ export default function HospitalRouting() {
       }
     })
     const unsubStatus = onSocketEvent('case:status', refreshCases)
+    const unsubOffered = onSocketEvent('dispatch:offered', refreshCases)
     const unsubAccepted = onSocketEvent('dispatch:accepted', refreshCases)
+    const unsubRejected = onSocketEvent('dispatch:rejected', refreshCases)
+    const unsubTimeout = onSocketEvent('dispatch:timeout', refreshCases)
     const unsubReassigned = onSocketEvent('dispatch:reassigned', refreshCases)
+    const unsubHospitalIncoming = onSocketEvent('hospital:incoming', refreshCases)
     const unsubLocation = onSocketEvent('ambulance:location', (loc) => {
       setCases((prev) =>
         prev.map((c) =>
@@ -328,13 +332,17 @@ export default function HospitalRouting() {
         ),
       )
     })
-    const pollTimer = window.setInterval(refreshCases, 10000)
+    const pollTimer = window.setInterval(refreshCases, 5000)
 
     return () => {
       unsubCreated()
       unsubStatus()
+      unsubOffered()
       unsubAccepted()
+      unsubRejected()
+      unsubTimeout()
       unsubReassigned()
+      unsubHospitalIncoming()
       unsubLocation()
       window.clearInterval(pollTimer)
     }
@@ -426,7 +434,7 @@ export default function HospitalRouting() {
     const found = cases.find((c) => c.id === id)
     if (!found) return
     const nextPickup = { lat: found.pickup.lat, lng: found.pickup.lng }
-    const nextNeeds = defaultNeedsForCase(found.type, found.severity)
+    const nextNeeds = defaultNeedsForCase(found.type, found.severity, found.description)
     updatePickupState(nextPickup, found.pickup.address || found.id)
     setNeeds(nextNeeds)
     void runRecommend(found.id, nextPickup, found.type, found.severity, nextNeeds, maxAlternatives)
@@ -793,6 +801,11 @@ export default function HospitalRouting() {
             )}
 
             <div className="hr-section-label" style={{ marginTop: '4px' }}>Required Capabilities (Optional)</div>
+            {selectedCase && (
+              <p className="hr-hint" style={{ marginTop: '-4px', marginBottom: '6px' }}>
+                Auto-selected for {selectedCase.type.toUpperCase()} ({selectedCase.severity}): {needs.length > 0 ? needs.join(', ') : 'None'}. Click any to adjust.
+              </p>
+            )}
             <div className="hr-cap-list">
               {CAPABILITY_OPTIONS.map((cap) => {
                 const active = needs.includes(cap.id)

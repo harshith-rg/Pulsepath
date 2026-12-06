@@ -15,6 +15,11 @@ export async function acceptAttempt(
 ): Promise<EmergencyCase> {
   let caseCode: string = ''
   let ambulanceId: string = ''
+  let ambulanceLabel: string = ''
+  let vehicleNumber: string | null = null
+  let driverId: string | null = null
+  let driverName: string | null = null
+  let driverPhone: string | null = null
   let hospitalId: string | null = null
   let etaMinutes: number = 0
   let emergencyType: string = ''
@@ -27,12 +32,14 @@ export async function acceptAttempt(
     const attemptRes = await client.query(
       `SELECT da.id, da.emergency_id, da.ambulance_id, da.attempt_no, da.outcome, da.expires_at,
               e.case_code, e.pickup_lat, e.pickup_lng, e.pickup_address, e.reporter_name, e.reporter_phone, e.description, e.type, e.severity, e.status as case_status,
-              a.label as amb_label, a.vehicle_number as amb_vehicle_number, a.driver_id, a.status as amb_status
+              a.label as amb_label, a.vehicle_number as amb_vehicle_number, a.driver_id, a.status as amb_status,
+              u.name as driver_name, u.phone as driver_phone
        FROM dispatch_attempts da
        JOIN emergencies e ON da.emergency_id = e.id
        JOIN ambulances a ON da.ambulance_id = a.id
+       LEFT JOIN users u ON a.driver_id = u.id
        WHERE da.id = $1
-       FOR UPDATE`,
+       FOR UPDATE OF da, e, a`,
       [attemptId]
     )
 
@@ -43,6 +50,11 @@ export async function acceptAttempt(
     const row = attemptRes.rows[0]
     caseCode = row.case_code
     ambulanceId = row.ambulance_id
+    ambulanceLabel = row.amb_label
+    vehicleNumber = row.amb_vehicle_number || null
+    driverId = row.driver_id || null
+    driverName = row.driver_name || null
+    driverPhone = row.driver_phone || null
     emergencyType = row.type
     severity = row.severity
 
@@ -81,7 +93,7 @@ export async function acceptAttempt(
 
     const chosenHospital = recResult.recommended?.hospital
     hospitalId = chosenHospital ? chosenHospital.id : null
-    etaMinutes = recResult.etaMinutes || 10
+    etaMinutes = Math.max(1, Math.round(recResult.etaMinutes || 10))
 
     // 6. Mark ambulance busy
     await client.query(
@@ -164,16 +176,21 @@ export async function acceptAttempt(
   cancelAttemptTimeout(attemptId)
 
   // POST-COMMIT EMITS
-  emitToRoom(`driver:${ambulanceId}`, 'dispatch:accepted', {
+  const acceptedPayload = {
     attemptId,
     caseId: caseCode,
     ambulanceId,
-    driverId: actorUserId || undefined,
-  })
-
-  emitToRoom('role:admin', 'dispatch:accepted', {
-    attemptId, caseId: caseCode, ambulanceId, driverId: actorUserId || undefined,
-  })
+    ambulanceLabel,
+    vehicleNumber,
+    driverId: actorUserId || driverId || undefined,
+    driverName,
+    driverPhone,
+    emergencyType,
+    severity,
+  }
+  emitToRoom(`driver:${ambulanceId}`, 'dispatch:accepted', acceptedPayload)
+  emitToRoom('role:admin', 'dispatch:accepted', acceptedPayload)
+  emitToRoom(`case:${caseCode}`, 'dispatch:accepted', acceptedPayload)
 
   emitToRoom('role:admin', 'case:status', {
     caseId: caseCode,

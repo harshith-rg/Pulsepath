@@ -2,6 +2,7 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import AICallScreen from './components/AICallScreen'
+import AmbulanceAssignedToast from './components/AmbulanceAssignedToast'
 import App from './App'
 import ReportEmergency from './pages/ReportEmergency'
 import TrackCase from './pages/TrackCase'
@@ -45,6 +46,7 @@ const userRoutes = (
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <BrowserRouter>
+      <AmbulanceAssignedToast />
       {isControlRoomApp ? controlRoomRoutes : userRoutes}
     </BrowserRouter>
   </React.StrictMode>,

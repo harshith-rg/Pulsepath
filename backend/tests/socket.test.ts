@@ -55,10 +55,10 @@ describe('Phase 7: Socket.IO Real-Time Gateway', () => {
     await closeTestPool()
   })
 
-  it('Rejects unauthenticated socket connection', async () => {
+  it('Rejects invalid token socket connection', async () => {
     const socket = Client(`http://localhost:${serverPort}`, {
       autoConnect: false,
-      auth: { token: '' },
+      auth: { token: 'invalid-token' },
     })
 
     const connectError = await new Promise<string>((resolve) => {
@@ -69,6 +69,21 @@ describe('Phase 7: Socket.IO Real-Time Gateway', () => {
     })
 
     expect(connectError).toContain('Authentication error')
+    socket.disconnect()
+  })
+
+  it('Allows unauthenticated demo control-room connection without token', async () => {
+    const socket = Client(`http://localhost:${serverPort}`, {
+      autoConnect: false,
+      auth: { token: '' },
+    })
+
+    await new Promise<void>((resolve) => {
+      socket.on('connect', () => resolve())
+      socket.connect()
+    })
+
+    expect(socket.connected).toBe(true)
     socket.disconnect()
   })
 

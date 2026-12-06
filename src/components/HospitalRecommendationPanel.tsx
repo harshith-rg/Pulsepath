@@ -12,10 +12,19 @@ const CAPABILITY_OPTIONS: Array<{ id: HospitalNeed; label: string }> = [
   { id: 'GENERAL', label: 'General medicine' },
 ]
 
-export function defaultNeedsForCase(emergencyType?: string, severity?: string): HospitalNeed[] {
+export function defaultNeedsForCase(
+  emergencyType?: string,
+  severity?: string,
+  description?: string,
+): HospitalNeed[] {
   const needs = new Set<HospitalNeed>()
-  if (severity?.toLowerCase() === 'critical') needs.add('ICU')
-  switch ((emergencyType || '').toLowerCase()) {
+  const type = (emergencyType || '').toLowerCase()
+  const sev = (severity || '').toLowerCase()
+  const desc = (description || '').toLowerCase()
+
+  if (sev === 'critical') needs.add('ICU')
+
+  switch (type) {
     case 'cardiac':
       needs.add('CARDIAC')
       needs.add('ICU')
@@ -24,16 +33,50 @@ export function defaultNeedsForCase(emergencyType?: string, severity?: string): 
       needs.add('NEURO')
       needs.add('ICU')
       break
+    case 'breathing':
+      needs.add('ICU')
+      needs.add('GENERAL')
+      break
+    case 'poisoning':
+      needs.add('ICU')
+      needs.add('GENERAL')
+      break
     case 'trauma':
     case 'accident':
     case 'fracture':
     case 'fire':
     case 'burn':
       needs.add('TRAUMA')
+      if (sev === 'high' || sev === 'critical') needs.add('ICU')
       break
     default:
-      needs.add('GENERAL')
       break
+  }
+
+  // Also infer capabilities from AI Call special context / description
+  if (/\b(heart attack|chest pain|cardiac|angina|arrhythmia)\b/.test(desc)) {
+    needs.add('CARDIAC')
+    needs.add('ICU')
+  }
+  if (/\b(stroke|face droop|slurred speech|neuro|seizure|paralysis)\b/.test(desc)) {
+    needs.add('NEURO')
+    needs.add('ICU')
+  }
+  if (/\b(breath|respirat|asthma|choking|oxygen|unconscious|not breathing)\b/.test(desc)) {
+    needs.add('ICU')
+  }
+  if (/\b(accident|trauma|bleed|fracture|fall|burn|fire|injury|crash)\b/.test(desc)) {
+    needs.add('TRAUMA')
+  }
+  if (/\b(pregnan|matern|labor|labour|delivery|obstetric)\b/.test(desc)) {
+    needs.add('MATERNITY')
+  }
+  if (/\b(paediatric|pediatric|child|infant|baby|newborn|kid)\b/.test(desc)) {
+    needs.add('PAEDIATRIC')
+  }
+
+  if (needs.size === 0) {
+    needs.add('GENERAL')
   }
   return Array.from(needs)
 }
