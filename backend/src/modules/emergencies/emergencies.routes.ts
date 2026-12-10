@@ -110,6 +110,48 @@ emergenciesRouter.get('/control-room/cases/:id', async (req, res, next) => {
   } catch (err) { next(err) }
 })
 
+emergenciesRouter.post('/control-room/cases/:id/status', async (req, res, next) => {
+  try {
+    const targetStatus = String(req.body?.status || '').trim() as CaseStatus
+    if (!['en_route', 'reached_patient', 'heading_to_hospital', 'handed_over', 'completed'].includes(targetStatus)) {
+      res.status(400).json({ error: { message: 'Invalid target status.' } })
+      return
+    }
+    const current = await getEmergencyCase(req.params.id, { id: null, role: 'admin' })
+    if (current.status === 'completed' || current.status === 'cancelled') {
+      res.status(200).json(current)
+      return
+    }
+    if (targetStatus === 'completed') {
+      const completed = await completeEmergencyCase(req.params.id, { id: null, role: 'admin' })
+      const payload = {
+        caseId: completed.id,
+        status: 'completed' as const,
+        note: 'Ambulance arrived at hospital; case completed',
+        timestamp: new Date().toISOString(),
+      }
+      emitToRoom('role:admin', 'case:status', payload)
+      emitToRoom(`case:${completed.id}`, 'case:status', payload)
+      res.status(200).json(completed)
+      return
+    }
+    await pool.query(
+      'UPDATE emergencies SET status = $1, updated_at = now() WHERE case_code = $2 OR id::text = $2',
+      [targetStatus, req.params.id]
+    )
+    const updated = await getEmergencyCase(req.params.id, { id: null, role: 'admin' })
+    const payload = {
+      caseId: updated.id,
+      status: targetStatus,
+      note: `Status updated to ${targetStatus}`,
+      timestamp: new Date().toISOString(),
+    }
+    emitToRoom('role:admin', 'case:status', payload)
+    emitToRoom(`case:${updated.id}`, 'case:status', payload)
+    res.status(200).json(updated)
+  } catch (err) { next(err) }
+})
+
 emergenciesRouter.get('/emergencies/:id', optionalAuth, async (req, res, next) => {
   try {
     const actor: ActorInfo | undefined = req.user
@@ -122,6 +164,19 @@ emergenciesRouter.get('/emergencies/:id', optionalAuth, async (req, res, next) =
     next(err)
   }
 })
+
+emergenciesRouter.post(
+  '/control-room/cases/:id/cancel',
+  async (req, res, next) => {
+    try {
+      const reason = String(req.body?.reason || '').trim() || 'Cancelled by caller'
+      const result = await cancelEmergencyCase(req.params.id, reason, { id: null, role: 'admin' })
+      res.status(200).json(result)
+    } catch (err) {
+      next(err)
+    }
+  }
+)
 
 emergenciesRouter.post(
   '/emergencies/:id/cancel',

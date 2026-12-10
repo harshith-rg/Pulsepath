@@ -200,6 +200,7 @@ export interface Api {
   listCases(filters?: { status?: CaseStatus; type?: EmergencyTypeId; limit?: number }): Promise<EmergencyCase[]>
   listControlRoomCases(): Promise<EmergencyCase[]>
   getControlRoomCase(id: string): Promise<EmergencyCase>
+  advanceControlRoomCaseStatus(id: string, status: CaseStatus): Promise<EmergencyCase>
   cancelCase(id: string, reason: string): Promise<EmergencyCase>
   completeCase(id: string): Promise<EmergencyCase>
   assignCase(id: string, ambulanceId: string): Promise<EmergencyCase>
@@ -367,6 +368,11 @@ const realApi: Api = {
   getCase: (id) => request<EmergencyCase>(`/emergencies/${encodeURIComponent(id)}`),
   listControlRoomCases: () => request<EmergencyCase[]>('/control-room/cases'),
   getControlRoomCase: (id) => request<EmergencyCase>(`/control-room/cases/${encodeURIComponent(id)}`),
+  advanceControlRoomCaseStatus: (id, status) =>
+    request<EmergencyCase>(`/control-room/cases/${encodeURIComponent(id)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
   listCases: (filters) => {
     const params = new URLSearchParams()
     if (filters?.status) params.set('status', filters.status)
@@ -375,11 +381,15 @@ const realApi: Api = {
     const qs = params.toString() ? `?${params.toString()}` : ''
     return request<EmergencyCase[]>(`/emergencies${qs}`)
   },
-  cancelCase: (id, reason) =>
-    request<EmergencyCase>(`/emergencies/${encodeURIComponent(id)}/cancel`, {
+  cancelCase: (id, reason) => {
+    const path = getStoredToken()
+      ? `/emergencies/${encodeURIComponent(id)}/cancel`
+      : `/control-room/cases/${encodeURIComponent(id)}/cancel`
+    return request<EmergencyCase>(path, {
       method: 'POST',
-      body: JSON.stringify({ reason }),
-    }),
+      body: JSON.stringify({ reason: reason.trim() || 'Cancelled by caller' }),
+    })
+  },
   completeCase: (id) =>
     request<EmergencyCase>(`/emergencies/${encodeURIComponent(id)}/complete`, {
       method: 'POST',

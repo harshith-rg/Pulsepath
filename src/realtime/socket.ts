@@ -57,8 +57,20 @@ export function getSocket(token?: string | null): Socket {
     setState('disconnected')
   })
 
-  socket.on('connect_error', () => {
+  socket.on('connect_error', (err) => {
     setState('disconnected')
+    if (err?.message?.includes('Authentication error') && effectiveToken) {
+      try {
+        localStorage.removeItem('aidflow_token')
+      } catch {
+        // ignore storage errors
+      }
+      currentToken = null
+      if (socket) {
+        socket.auth = {}
+        socket.disconnect().connect()
+      }
+    }
   })
 
   return socket

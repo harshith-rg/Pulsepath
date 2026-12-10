@@ -56,7 +56,7 @@ alertsRouter.post('/pre-alerts', optionalAuth, async (req, res, next) => {
       `INSERT INTO alerts (type, message, emergency_id, target_role, hospital_id, metadata)
        VALUES ('hospital', $1, $2, 'hospital', $3, $4::jsonb)
        ON CONFLICT (emergency_id) WHERE type = 'hospital' AND metadata->>'kind' = 'pre_alert'
-       DO UPDATE SET message = EXCLUDED.message, hospital_id = COALESCE(EXCLUDED.hospital_id, alerts.hospital_id), metadata = EXCLUDED.metadata
+       DO UPDATE SET message = EXCLUDED.message, hospital_id = COALESCE(EXCLUDED.hospital_id, alerts.hospital_id), metadata = EXCLUDED.metadata, acknowledged = FALSE, created_at = now()
        RETURNING id, acknowledged, created_at`,
       [`Incoming emergency ${caseCode}: ${metadata.emergencyType} (${metadata.severity}). ${metadata.ambulanceLabel} dispatched; ETA ${metadata.etaMinutes || 'unknown'} min.`, emergency.id, hospital?.id || null, JSON.stringify(metadata)]
     )
@@ -185,6 +185,39 @@ alertsRouter.patch('/alerts/:id/acknowledge', optionalAuth, async (req, res, nex
     )
 
     const r = updateRes.rows[0]
+
+    // If this is a hospital pre-alert, advance the linked emergency case to heading_to_hospital in real time
+    if (r.type === 'hospital' && r.emergency_id) {
+      try {
+        const emgRes = await pool.query(
+          'SELECT id, case_code, status FROM emergencies WHERE id = $1',
+          [r.emergency_id]
+        )
+        const emg = emgRes.rows[0]
+        if (emg && ['assigned', 'en_route', 'reached_patient'].includes(emg.status)) {
+          await pool.query(
+            `UPDATE emergencies SET status = 'heading_to_hospital', updated_at = now() WHERE id = $1`,
+            [emg.id]
+          )
+          await pool.query(
+            `INSERT INTO emergency_status_history (emergency_id, from_status, to_status, note)
+             VALUES ($1, $2, 'heading_to_hospital', 'Hospital pre-alert acknowledged; ambulance heading to hospital')`,
+            [emg.id, emg.status]
+          )
+          const statusPayload = {
+            caseId: emg.case_code,
+            status: 'heading_to_hospital' as const,
+            note: 'Hospital pre-alert acknowledged; heading to hospital',
+            timestamp: new Date().toISOString(),
+          }
+          emitToRoom('role:admin', 'case:status', statusPayload)
+          emitToRoom(`case:${emg.case_code}`, 'case:status', statusPayload)
+        }
+      } catch {
+        // Non-blocking status sync
+      }
+    }
+
     res.json({
       id: r.id,
       type: r.type,

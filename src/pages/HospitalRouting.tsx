@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { MapContainer, Marker, Polyline, Popup, TileLayer, Tooltip, useMap, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
@@ -154,8 +154,11 @@ function MapController({
 }
 
 export default function HospitalRouting() {
+  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const initialCaseId = searchParams.get('caseId')
+  const initialCaseId = searchParams.get('caseId') || ''
+  const initialHospitalName = searchParams.get('hospital') || ''
+  const initialLiveTracking = searchParams.get('liveTracking') === '1'
 
   const [activeTab, setActiveTab] = useState<'recommend' | 'hospitals' | 'overview'>('recommend')
   const [hospSearch, setHospSearch] = useState<string>('')
@@ -216,8 +219,14 @@ export default function HospitalRouting() {
   const [progress, setProgress] = useState<number>(1)
   const [playing, setPlaying] = useState<boolean>(false)
   const [speed, setSpeed] = useState<1 | 2 | 4>(1)
+  const [liveTrackingTarget, setLiveTrackingTarget] = useState<{
+    caseId: string
+    hospitalId: string
+    hospitalName: string
+  } | null>(null)
   const rafRef = useRef<number>(0)
   const lastFrameRef = useRef<number>(0)
+  const completedTripRef = useRef<string | null>(null)
 
   const showToast = (msg: string) => {
     setMotionNotice(msg)
@@ -316,9 +325,23 @@ export default function HospitalRouting() {
         showToast(`New emergency ${incoming.id} received & loaded.`)
       }
     })
-    const unsubStatus = onSocketEvent('case:status', refreshCases)
+    const unsubStatus = onSocketEvent('case:status', (ev) => {
+      refreshCases()
+      if (ev?.status === 'assigned' || ev?.status === 'heading_to_hospital' || ev?.status === 'en_route') {
+        setProgress(0)
+        setPlaying(true)
+      }
+    })
     const unsubOffered = onSocketEvent('dispatch:offered', refreshCases)
-    const unsubAccepted = onSocketEvent('dispatch:accepted', refreshCases)
+    const unsubAccepted = onSocketEvent('dispatch:accepted', (ev) => {
+      refreshCases()
+      if (ev?.caseId) {
+        setSelectedCaseId(ev.caseId)
+      }
+      setProgress(0)
+      setPlaying(true)
+      showToast(`Ambulance assigned for ${ev?.caseId || 'case'} — tracking route to selected hospital.`)
+    })
     const unsubRejected = onSocketEvent('dispatch:rejected', refreshCases)
     const unsubTimeout = onSocketEvent('dispatch:timeout', refreshCases)
     const unsubReassigned = onSocketEvent('dispatch:reassigned', refreshCases)
@@ -410,17 +433,81 @@ export default function HospitalRouting() {
       })
       setRoundTripMs(Math.round(performance.now() - t0))
       setResult(data)
-      setSelectedDestination(data.recommended)
-      setActiveRoute({
-        label: data.recommended.name,
-        hospitalId: data.recommended.hospitalId,
-        lat: data.recommended.lat,
-        lng: data.recommended.lng,
-        distanceKm: data.route.distanceKm,
-        etaMin: data.route.etaMin,
-        polyline: data.route.polyline,
-      })
-      setProgress(1)
+
+      // If redirected back after Pre-Alert acknowledgement, lock onto that exact hospital & start Live Tracking
+      const ackMatch =
+        initialHospitalName &&
+        ([data.recommended, ...data.alternatives].find(
+          (h) => h.name.toLowerCase() === initialHospitalName.toLowerCase(),
+        ) || null)
+
+      if (ackMatch && ackMatch.hospitalId !== data.recommended.hospitalId) {
+        const resolved = resolveAltCoords(ackMatch)
+        setSelectedDestination(resolved)
+        const dLat = resolved.lat ?? data.recommended.lat
+        const dLng = resolved.lng ?? data.recommended.lng
+        try {
+          const r = await api.getAmbulanceRoute(origin, { lat: dLat, lng: dLng })
+          const poly: Array<[number, number]> =
+            r.geometry && r.geometry.length >= 2
+              ? r.geometry.map((p) => [p.lat, p.lng])
+              : [[origin.lat, origin.lng], [dLat, dLng]]
+          setActiveRoute({
+            label: resolved.name,
+            hospitalId: resolved.hospitalId,
+            lat: dLat,
+            lng: dLng,
+            distanceKm: r.distanceKm,
+            etaMin: r.durationMin,
+            polyline: poly,
+          })
+        } catch {
+          setActiveRoute({
+            label: resolved.name,
+            hospitalId: resolved.hospitalId,
+            lat: dLat,
+            lng: dLng,
+            distanceKm: resolved.distanceKm,
+            etaMin: resolved.etaMin,
+            polyline: [[origin.lat, origin.lng], [dLat, dLng]],
+          })
+        }
+        if (initialLiveTracking && caseId) {
+          setLiveTrackingTarget({
+            caseId,
+            hospitalId: resolved.hospitalId,
+            hospitalName: resolved.name,
+          })
+          setPreAlertStatus(`Pre-alert acknowledged by ${resolved.name} · Live tracking active`)
+          setProgress(0)
+          setPlaying(!reduceMotion)
+        } else {
+          setProgress(1)
+        }
+      } else {
+        setSelectedDestination(data.recommended)
+        setActiveRoute({
+          label: data.recommended.name,
+          hospitalId: data.recommended.hospitalId,
+          lat: data.recommended.lat,
+          lng: data.recommended.lng,
+          distanceKm: data.route.distanceKm,
+          etaMin: data.route.etaMin,
+          polyline: data.route.polyline,
+        })
+        if (initialLiveTracking && caseId) {
+          setLiveTrackingTarget({
+            caseId,
+            hospitalId: data.recommended.hospitalId,
+            hospitalName: data.recommended.name,
+          })
+          setPreAlertStatus(`Pre-alert acknowledged by ${data.recommended.name} · Live tracking active`)
+          setProgress(0)
+          setPlaying(!reduceMotion)
+        } else {
+          setProgress(1)
+        }
+      }
       setFitNonce((n) => n + 1)
     } catch (err: any) {
       setError(err?.message || 'Could not compute hospital recommendation.')
@@ -456,11 +543,16 @@ export default function HospitalRouting() {
     if (alsoSelect) {
       setSelectedDestination(alt)
       setPreAlertStatus(null)
+      setLiveTrackingTarget(null)
       showToast(`Selected ${alt.name} for pre-alert`)
     }
     if (alt.lat == null || alt.lng == null) return
     try {
       const route = await api.getAmbulanceRoute(pickup, { lat: alt.lat, lng: alt.lng })
+      const poly: Array<[number, number]> =
+        route.geometry && route.geometry.length >= 2
+          ? route.geometry.map((p) => [p.lat, p.lng])
+          : [[pickup.lat, pickup.lng], [alt.lat, alt.lng]]
       setPlaying(false)
       cancelAnimationFrame(rafRef.current)
       setActiveRoute({
@@ -470,7 +562,7 @@ export default function HospitalRouting() {
         lng: alt.lng,
         distanceKm: route.distanceKm,
         etaMin: route.durationMin,
-        polyline: route.geometry.map((p) => [p.lat, p.lng]),
+        polyline: poly,
       })
       if (alsoSelect) {
         setSelectedDestination({
@@ -479,10 +571,21 @@ export default function HospitalRouting() {
           etaMin: route.durationMin,
         })
       }
-      setProgress(1)
+      setProgress(0)
       setFitNonce((n) => n + 1)
     } catch {
-      /* keep current route */
+      // Fallback direct line if route fetch fails so selected hospital still updates on map
+      setActiveRoute({
+        label: alt.name,
+        hospitalId: alt.hospitalId,
+        lat: alt.lat,
+        lng: alt.lng,
+        distanceKm: alt.distanceKm,
+        etaMin: alt.etaMin,
+        polyline: [[pickup.lat, pickup.lng], [alt.lat, alt.lng]],
+      })
+      setProgress(0)
+      setFitNonce((n) => n + 1)
     }
   }
 
@@ -507,7 +610,12 @@ export default function HospitalRouting() {
         hospitalName: target.name,
         etaMinutes: Math.round(target.etaMin),
       })
-      setPreAlertStatus(`Pre-alert sent to ${target.name}`)
+      setPreAlertStatus(`Pre-alert sent to ${target.name} — redirecting to Pre-alert for acknowledgement…`)
+      showToast(`Pre-alert sent to ${target.name}. Please acknowledge on the Pre-alert page.`)
+      void api.listControlRoomCases().then(setCases).catch(() => undefined)
+      window.setTimeout(() => {
+        navigate('/pre-alerts')
+      }, 600)
     } catch (err: any) {
       setPreAlertStatus(err?.message || 'Failed to send pre-alert')
     }
@@ -516,9 +624,22 @@ export default function HospitalRouting() {
   const activePolyline = activeRoute?.polyline || []
   const { cum, total } = useMemo(() => buildCumulativeDistances(activePolyline), [activePolyline])
   const previewDurationMs = useMemo(
-    () => Math.min(20000, Math.max(6000, (total / 1000) * 2500)),
+    () => Math.min(24000, Math.max(12000, (total / 1000) * 3500)),
     [total],
   )
+
+  // Auto-start ambulance route animation to the selected hospital whenever the active case is accepted/en route
+  const autoPlayedCaseRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!selectedCase || reduceMotion || activePolyline.length < 2) return
+    const isMovingCase = ['assigned', 'en_route', 'reached_patient', 'heading_to_hospital'].includes(selectedCase.status)
+    const key = `${selectedCase.id}:${activeRoute?.hospitalId || activeRoute?.label}:${selectedCase.status}`
+    if (isMovingCase && autoPlayedCaseRef.current !== key) {
+      autoPlayedCaseRef.current = key
+      setProgress(0)
+      setPlaying(true)
+    }
+  }, [selectedCase?.id, selectedCase?.status, activeRoute?.hospitalId, activeRoute?.label, activePolyline.length, reduceMotion])
 
   useEffect(() => {
     if (!playing || reduceMotion || activePolyline.length < 2) {
@@ -533,6 +654,17 @@ export default function HospitalRouting() {
         const next = prev + (dt * speed) / previewDurationMs
         if (next >= 1) {
           setPlaying(false)
+          if (
+            liveTrackingTarget &&
+            selectedCase?.id === liveTrackingTarget.caseId &&
+            completedTripRef.current !== liveTrackingTarget.caseId
+          ) {
+            completedTripRef.current = liveTrackingTarget.caseId
+            void api
+              .advanceControlRoomCaseStatus(liveTrackingTarget.caseId, 'completed')
+              .then(() => api.listControlRoomCases().then(setCases))
+              .catch(() => undefined)
+          }
           return 1
         }
         return next
@@ -1010,7 +1142,9 @@ export default function HospitalRouting() {
                 {interp && (
                   <Marker position={interp.pos} icon={ambulanceMovingIcon} zIndexOffset={1200}>
                     <Tooltip direction="top" offset={[0, -22]}>
-                      {selectedCase?.ambulance?.label || 'Route Preview Unit'} ({Math.round(progress * 100)}%)
+                      {liveTrackingTarget && liveTrackingTarget.caseId === selectedCase?.id
+                        ? `Live Tracking → ${liveTrackingTarget.hospitalName} (${Math.round(progress * 100)}%)`
+                        : `${selectedCase?.ambulance?.label || 'Route Preview Unit'} (${Math.round(progress * 100)}%)`}
                     </Tooltip>
                     <Popup>
                       <strong>{selectedCase?.ambulance?.label || 'Route Preview'}</strong>
@@ -1021,22 +1155,56 @@ export default function HospitalRouting() {
                         </>
                       ) : null}
                       <br />
-                      Status: {selectedCase ? selectedCase.status.replace(/_/g, ' ') : 'Preview'}
+                      {liveTrackingTarget && liveTrackingTarget.caseId === selectedCase?.id
+                        ? `Live Tracking → ${liveTrackingTarget.hospitalName}`
+                        : `Status: ${selectedCase ? selectedCase.status.replace(/_/g, ' ') : 'Preview'}`}
                       <br />
-                      Telemetry: Simulated route preview ({Math.round(progress * 100)}%)
+                      Progress: {Math.round(progress * 100)}% ({coveredKm} / {totalKm.toFixed(2)} km)
                     </Popup>
                   </Marker>
                 )}
               </MapContainer>
 
-              {activeRoute && activePolyline.length >= 2 && (
+              {activeRoute && activePolyline.length >= 2 && (() => {
+                const isLiveTrip = Boolean(liveTrackingTarget && liveTrackingTarget.caseId === selectedCase?.id)
+                const remainingKm = Math.max(0, totalKm - Number(coveredKm)).toFixed(2)
+                const remainingMin = Math.max(0, activeRoute.etaMin * (1 - progress)).toFixed(1)
+                return (
                 <div className="hr-scrubber">
                   <div className="hr-scrubber-top">
-                    <span>
-                      <strong>ROUTE PREVIEW</strong> · 🚑 → 🏥 {activeRoute.label}
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      {isLiveTrip ? (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            background: progress >= 1 ? '#0ea5e9' : '#10b981',
+                            color: '#052e16',
+                            fontWeight: 800,
+                            fontSize: '11px',
+                            letterSpacing: '0.04em',
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {progress >= 1 ? 'ARRIVED' : '● LIVE TRACKING'}
+                        </span>
+                      ) : (
+                        <strong>ROUTE PREVIEW</strong>
+                      )}
+                      <span>
+                        🚑 {selectedCase?.ambulance?.label || ''} → 🏥 {activeRoute.label}
+                      </span>
                     </span>
                     <span>
-                      {Math.round(progress * 100)}% of route · {coveredKm} of {totalKm.toFixed(2)} km
+                      {isLiveTrip
+                        ? progress >= 1
+                          ? `Arrived at ${activeRoute.label} (${totalKm.toFixed(2)} km)`
+                          : `${remainingMin} min left · ${remainingKm} km remaining (${Math.round(progress * 100)}%)`
+                        : `${Math.round(progress * 100)}% of route · ${coveredKm} of ${totalKm.toFixed(2)} km`}
                     </span>
                   </div>
                   <div className="hr-scrubber-controls">
@@ -1076,7 +1244,8 @@ export default function HospitalRouting() {
                     </button>
                   </div>
                 </div>
-              )}
+                )
+              })()}
             </div>
             <div style={{ fontSize: '0.74rem', color: 'var(--hr-muted)' }}>
               Click anywhere on the map to test another pickup coordinate, or press ▶ / ↺ to watch the ambulance travel along the road.

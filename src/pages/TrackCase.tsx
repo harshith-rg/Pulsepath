@@ -243,6 +243,29 @@ export default function TrackCase() {
     hospital: recommendedHospital,
   })
 
+  const autoStartedRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!data || data.status === 'cancelled') return
+    const acceptedByBackend = [
+      'assigned',
+      'en_route',
+      'reached_patient',
+      'heading_to_hospital',
+      'handed_over',
+      'completed',
+    ].includes(data.status)
+    if (
+      acceptedByBackend &&
+      !sim.moving &&
+      !sim.completed &&
+      sim.planState === 'ready' &&
+      autoStartedRef.current !== data.id
+    ) {
+      autoStartedRef.current = data.id
+      sim.startSimulation()
+    }
+  }, [data?.id, data?.status, sim.moving, sim.completed, sim.planState, sim.startSimulation])
+
   // The dispatch page uses a client-side ambulance simulation. Persist its
   // assignment + selected hospital through the backend so the Control Room
   // can load the same durable pre-alert from PostgreSQL.
@@ -361,13 +384,29 @@ export default function TrackCase() {
 
   // ---------- case view ----------
   const cancelled = data.status === 'cancelled'
-  const ticked = sim.ticked
-  const finished = cancelled || sim.completed
+  const backendIdx = ORDER.indexOf(data.status)
+  const backendAccepted = backendIdx >= 2
+  const backendTicked =
+    data.status === 'completed'
+      ? STEP_TEXT.length
+      : backendIdx >= 2
+        ? backendIdx + 1
+        : 1 // Request received is always done once case exists; Contacting ambulance is active
+  const ticked = cancelled
+    ? sim.ticked
+    : !backendAccepted
+      ? backendTicked
+      : Math.max(backendTicked, sim.ticked)
+  const finished = cancelled || data.status === 'completed' || sim.completed
   const typeInfo = EMERGENCY_TYPES.find((t) => t.id === data.type)
 
-  // Which workflow status is current: the last ticked step (step 1 -> 'waiting').
-  const viewStatus: CaseStatus = cancelled ? 'cancelled' : STEP_TEXT[Math.max(0, ticked - 1)].status
-  const canCancel = !cancelled && !sim.completed && ACTIVE_STATUSES.includes(viewStatus)
+  // Which workflow status is current: prefer real backend status once accepted, or simulation progression.
+  const viewStatus: CaseStatus = cancelled
+    ? 'cancelled'
+    : !backendAccepted
+      ? data.status
+      : STEP_TEXT[Math.min(STEP_TEXT.length - 1, Math.max(0, ticked - 1))].status
+  const canCancel = !cancelled && !finished && ACTIVE_STATUSES.includes(viewStatus)
   const head = HEAD[viewStatus]
 
   const lastReal =
@@ -376,7 +415,7 @@ export default function TrackCase() {
       .find((h) => h.status !== 'cancelled')?.status ?? 'waiting'
   const lastIdx = ORDER.indexOf(lastReal)
 
-  // Step i is ticked once the simulation has ticked it; the next one is "active".
+  // Step i is ticked once done; the next one is "active".
   const stepState = (i: number): 'done' | 'active' | '' => {
     if (cancelled) return i <= lastIdx ? 'done' : ''
     if (i < ticked) return 'done'
@@ -385,8 +424,12 @@ export default function TrackCase() {
   }
 
   const stepTime = (i: number): number | undefined => {
+    const stepStatus = STEP_TEXT[i]?.status
+    const histEntry = data.history.find((h) => h.status === stepStatus)
+    if (histEntry) return new Date(histEntry.at).getTime()
+    if (i === 0) return new Date(data.createdAt).getTime()
     if (i < ticked) return sim.tickAt(i)
-    if (i === ticked) return i === 0 ? new Date(data.createdAt).getTime() : sim.tickAt(i - 1)
+    if (i === ticked) return sim.tickAt(i - 1)
     return undefined
   }
 
@@ -668,22 +711,40 @@ export default function TrackCase() {
               )}
 
               {finished && (
-                <Link
-                  className="af-primary"
-                  to="/emergency"
-                  style={{
-                    marginTop: 16,
-                    textAlign: 'center',
-                    display: 'block',
-                    padding: 12,
-                    borderRadius: 10,
-                    background: '#e11d2e',
-                    color: '#fff',
-                    fontWeight: 600,
-                  }}
-                >
-                  Report another emergency
-                </Link>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: 16 }}>
+                  <Link
+                    className="af-primary"
+                    to="/emergency"
+                    style={{
+                      textAlign: 'center',
+                      display: 'block',
+                      padding: 12,
+                      borderRadius: 10,
+                      background: '#e11d2e',
+                      color: '#fff',
+                      fontWeight: 600,
+                      textDecoration: 'none',
+                    }}
+                  >
+                    {cancelled ? '📞 Start New AI Emergency Call' : 'Report another emergency'}
+                  </Link>
+                  {cancelled && (
+                    <Link
+                      className="af-link-btn"
+                      to="/emergency/accessibility"
+                      style={{
+                        textAlign: 'center',
+                        display: 'block',
+                        padding: 10,
+                        borderRadius: 10,
+                        border: '1px solid rgba(148, 163, 184, 0.35)',
+                        textDecoration: 'none',
+                      }}
+                    >
+                      Report New Emergency (Accessible Form)
+                    </Link>
+                  )}
+                </div>
               )}
             </div>
           </div>

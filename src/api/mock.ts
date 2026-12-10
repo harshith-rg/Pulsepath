@@ -437,6 +437,10 @@ export const mockApi: Api = {
     return this.getCase(id)
   },
 
+  async advanceControlRoomCaseStatus(id, _status) {
+    return this.getCase(id)
+  },
+
   async completeCase(id) {
     await sleep(200)
     const c = await this.getCase(id)

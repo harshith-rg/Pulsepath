@@ -192,12 +192,14 @@ export async function acceptAttempt(
   emitToRoom('role:admin', 'dispatch:accepted', acceptedPayload)
   emitToRoom(`case:${caseCode}`, 'dispatch:accepted', acceptedPayload)
 
-  emitToRoom('role:admin', 'case:status', {
+  const statusPayload = {
     caseId: caseCode,
-    status: 'assigned',
+    status: 'assigned' as const,
     note: `Ambulance assigned to case ${caseCode}`,
     timestamp: new Date().toISOString(),
-  })
+  }
+  emitToRoom('role:admin', 'case:status', statusPayload)
+  emitToRoom(`case:${caseCode}`, 'case:status', statusPayload)
 
   if (hospitalId) {
     if (preAlertId) {

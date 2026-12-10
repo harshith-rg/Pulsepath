@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { ControlShell } from './ControlRoom'
 import { api, type HospitalPreAlert } from '../api/client'
 import { getSocket } from '../realtime/socket'
@@ -9,10 +10,12 @@ const formatTime = (value: string) => new Date(value).toLocaleTimeString('en-IN'
 const severityLabel = (value: string) => value ? value.charAt(0).toUpperCase() + value.slice(1).toLowerCase() : 'Not specified'
 
 export default function PreAlerts() {
+  const navigate = useNavigate()
   const [records, setRecords] = useState<HospitalPreAlert[]>([])
   const [filter, setFilter] = useState<Filter>('All')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [ackNotice, setAckNotice] = useState('')
 
   const refresh = useCallback(async () => {
     try {
@@ -46,10 +49,16 @@ export default function PreAlerts() {
     (filter === 'Pending Acknowledgement' && !record.acknowledged)
   ), [records, filter])
 
-  const markAcknowledged = async (id: string) => {
+  const markAcknowledged = async (record: HospitalPreAlert) => {
     try {
-      await api.acknowledgeAlert(id)
-      setRecords(current => current.map(item => item.id === id ? { ...item, acknowledged: true } : item))
+      await api.acknowledgeAlert(record.id)
+      setRecords(current => current.map(item => item.id === record.id ? { ...item, acknowledged: true } : item))
+      setAckNotice(`Acknowledged by ${record.hospitalName} — redirecting to Live Tracking…`)
+      window.setTimeout(() => {
+        navigate(
+          `/hospital-routing?caseId=${encodeURIComponent(record.caseCode)}&hospital=${encodeURIComponent(record.hospitalName)}&liveTracking=1`
+        )
+      }, 900)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not acknowledge this pre-alert.')
     }
@@ -73,6 +82,15 @@ export default function PreAlerts() {
           {(['All', 'Sent', 'Acknowledged', 'Pending Acknowledgement'] as Filter[]).map(item => <button key={item} type="button" className={filter === item ? 'active' : ''} onClick={() => setFilter(item)}>{item}</button>)}
         </div>
         {error && <p className="pa-empty" role="alert">{error}</p>}
+        {ackNotice && (
+          <p
+            className="pa-empty"
+            role="status"
+            style={{ color: '#10b981', fontWeight: 700, background: 'rgba(16,185,129,0.12)', borderRadius: '10px', padding: '10px 14px', marginBottom: '12px' }}
+          >
+            ✓ {ackNotice}
+          </p>
+        )}
         {loading ? <p className="pa-empty">Loading pre-alerts…</p> : visible.length === 0 ? <p className="pa-empty">{records.length === 0 ? 'No pre-alerts yet. A pre-alert will appear here immediately after an ambulance is assigned and a hospital is selected.' : 'No records match this filter.'}</p> : (
           <div className="pa-list">
             {visible.map(record => {
@@ -95,7 +113,7 @@ export default function PreAlerts() {
                   <div className="pa-wide"><small>PICKUP LOCATION</small><strong>{record.pickupAddress || `GPS ${record.pickupLat.toFixed(5)}, ${record.pickupLng.toFixed(5)}`}</strong></div>
                   <div className="pa-wide"><small>HOSPITAL DESTINATION</small><strong>{record.hospitalName} · {record.hospitalAddress || 'Address unavailable'}</strong></div>
                 </div>
-                <div className="pa-card-footer"><span>Pre-alert generated {new Date(record.createdAt).toLocaleString('en-IN')}</span>{!record.acknowledged && <button type="button" onClick={() => void markAcknowledged(record.id)}>Mark acknowledged</button>}</div>
+                <div className="pa-card-footer"><span>Pre-alert generated {new Date(record.createdAt).toLocaleString('en-IN')}</span>{!record.acknowledged ? <button type="button" onClick={() => void markAcknowledged(record)}>Acknowledge</button> : <button type="button" onClick={() => navigate(`/hospital-routing?caseId=${encodeURIComponent(record.caseCode)}&hospital=${encodeURIComponent(record.hospitalName)}&liveTracking=1`)}>Open Live Tracking →</button>}</div>
                 <p className="pa-demo-note">Pre-alert saved in the AidFlow backend and delivered to the Control Room in real time. External hospital notification requires a connected hospital endpoint.</p>
               </article>
             })}

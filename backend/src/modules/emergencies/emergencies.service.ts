@@ -225,7 +225,8 @@ export async function cancelEmergencyCase(
   reason: string,
   actor: ActorInfo
 ): Promise<EmergencyCase> {
-  return withTransaction(async (client) => {
+  let caseCode = ''
+  const updated = await withTransaction(async (client) => {
     const caseRes = await client.query(
       'SELECT id, case_code, reporter_id, assigned_ambulance_id, status FROM emergencies WHERE case_code = $1 OR id::text = $1 FOR UPDATE',
       [caseCodeOrId]
@@ -235,6 +236,7 @@ export async function cancelEmergencyCase(
     }
 
     const row = caseRes.rows[0]
+    caseCode = row.case_code
 
     // Authorization
     if (actor.role !== 'admin' && row.reporter_id !== actor.id) {
@@ -263,6 +265,19 @@ export async function cancelEmergencyCase(
 
     return getEmergencyCase(row.case_code, actor, client)
   })
+
+  if (caseCode) {
+    const payload = {
+      caseId: caseCode,
+      status: 'cancelled' as const,
+      note: reason,
+      timestamp: new Date().toISOString(),
+    }
+    emitToRoom('role:admin', 'case:status', payload)
+    emitToRoom(`case:${caseCode}`, 'case:status', payload)
+  }
+
+  return updated
 }
 
 export async function completeEmergencyCase(
