@@ -12,7 +12,7 @@ export type CaseStatus =
   | 'completed'
   | 'cancelled'
 
-export type AttemptOutcome = 'pending' | 'accepted' | 'rejected' | 'timed_out'
+export type AttemptOutcome = 'pending' | 'accepted' | 'rejected' | 'timed_out' | 'expired' | 'cancelled'
 export type Severity = 'critical' | 'high' | 'medium'
 export type Role = 'patient' | 'driver' | 'hospital' | 'admin'
 

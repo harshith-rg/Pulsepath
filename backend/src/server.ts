@@ -5,7 +5,7 @@ import { pool } from './db/pool'
 import { logger } from './utils/logger'
 import { setupSocketIO } from './realtime/socket'
 import { startScheduler, stopScheduler } from './modules/dispatch/scheduler'
-import { startDispatch } from './modules/dispatch/engine'
+import { reconcileRecentDemoEmergencies } from './modules/dispatch/service'
 
 const server = http.createServer(app)
 setupSocketIO(server)
@@ -27,42 +27,22 @@ async function refreshDemoAmbulanceTelemetry() {
   }
 }
 
-async function dispatchWaitingCases() {
-  if (!env.SIMULATION_ENABLED) return
-  try {
-    const waitingRes = await pool.query(
-      `SELECT id, case_code FROM emergencies
-       WHERE status = 'waiting' AND assigned_ambulance_id IS NULL
-       ORDER BY created_at DESC
-       LIMIT 10`
-    )
-    if (waitingRes.rows.length > 0) {
-      await pool.query(
-        `UPDATE emergencies
-         SET retry_count = 0, next_retry_at = NULL, updated_at = now()
-         WHERE status = 'waiting' AND assigned_ambulance_id IS NULL`
-      )
-      for (const row of waitingRes.rows) {
-        void startDispatch(row.case_code || row.id)
-      }
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to re-dispatch waiting cases on startup')
-  }
-}
-
 server.listen(env.PORT, async () => {
   logger.info(`AidFlow backend listening on http://localhost:${env.PORT}`)
   try {
     await pool.query('SELECT 1')
     logger.info('PostgreSQL connection OK')
     await refreshDemoAmbulanceTelemetry()
-    await dispatchWaitingCases()
     heartbeatInterval = setInterval(() => {
       void refreshDemoAmbulanceTelemetry()
     }, 60_000)
     heartbeatInterval.unref()
-    startScheduler(2000)
+    startScheduler(1000)
+    if (env.SIMULATION_ENABLED) {
+      reconcileRecentDemoEmergencies().catch((err) =>
+        logger.error({ err }, 'Recent demo emergency reconciliation failed')
+      )
+    }
   } catch (err) {
     logger.error({ err }, 'Cannot reach PostgreSQL. Check DATABASE_URL, then run "npm run db:reset".')
   }

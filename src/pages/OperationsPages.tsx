@@ -101,7 +101,7 @@ export function LiveTracking() {
   const detail = selectedDetails?.id === selectedId ? selectedDetails : selected
   const locatedCases = cases.filter(c => Number.isFinite(c.pickup?.lat) && Number.isFinite(c.pickup?.lng))
   // Same simulation as the Ambulance Dispatch page: same ambulance, same route, same movement.
-  const sim = useDispatchSimulation({ caseId: selected?.id, pickup: selected?.pickup, createdAt: selected?.createdAt, frozen: selected?.status === 'cancelled', hospital: selected?.hospital })
+  const sim = useDispatchSimulation({ caseId: selected?.id, pickup: selected?.pickup, createdAt: selected?.createdAt, frozen: selected?.status === 'cancelled', hospital: detail?.hospital ?? selected?.hospital, assignedAmbulance: detail?.ambulance ?? selected?.ambulance, waitForAssignedAmbulance: true })
   const caseClosed = !selected || selected.status === 'cancelled'
   const simLive = !caseClosed && sim.assigned && Boolean(sim.plan)
   const simAmbulance = sim.assigned && sim.plan ? completeDemoFleet.find(unit => unit.id === sim.plan?.ambulance.id) : undefined

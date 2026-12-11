@@ -16,6 +16,7 @@ import { STEP_MS, useDispatchSimulation } from '../services/dispatchSim'
 import './TrackCase.css'
 import './control-room.css'
 import { bengaluruAllHospitals } from '../data/bengaluru'
+import { onSocketEvent } from '../realtime/socket'
 
 const ORDER: CaseStatus[] = [
   'waiting',
@@ -176,6 +177,7 @@ export default function TrackCase() {
     null
   )
   const [preAlertMessage, setPreAlertMessage] = useState('')
+  const [dispatchOutcome, setDispatchOutcome] = useState<'accepted' | 'expired' | null>(null)
   const preAlertKeys = useRef(new Set<string>())
 
   // Route transitions can preserve the previous page's scroll position in an SPA.
@@ -189,6 +191,7 @@ export default function TrackCase() {
     if (!caseId) return
     setData(null)
     setError(null)
+    setDispatchOutcome(null)
     const stop = api.subscribeCase(
       caseId,
       (c) => {
@@ -197,7 +200,13 @@ export default function TrackCase() {
       },
       (e) => setError(e)
     )
-    return stop
+    const offResolved = onSocketEvent('emergency:resolved', (payload) => {
+      if (payload.caseId === caseId) {
+        setDispatchOutcome(payload.outcome)
+        if (payload.outcome === 'expired') setError(null)
+      }
+    })
+    return () => { stop(); offResolved() }
   }, [caseId, attempt])
 
   useEffect(() => {
@@ -241,30 +250,9 @@ export default function TrackCase() {
     createdAt: data?.createdAt,
     frozen: data?.status === 'cancelled',
     hospital: recommendedHospital,
+    assignedAmbulance: data?.ambulance,
+    waitForAssignedAmbulance: true,
   })
-
-  const autoStartedRef = useRef<string | null>(null)
-  useEffect(() => {
-    if (!data || data.status === 'cancelled') return
-    const acceptedByBackend = [
-      'assigned',
-      'en_route',
-      'reached_patient',
-      'heading_to_hospital',
-      'handed_over',
-      'completed',
-    ].includes(data.status)
-    if (
-      acceptedByBackend &&
-      !sim.moving &&
-      !sim.completed &&
-      sim.planState === 'ready' &&
-      autoStartedRef.current !== data.id
-    ) {
-      autoStartedRef.current = data.id
-      sim.startSimulation()
-    }
-  }, [data?.id, data?.status, sim.moving, sim.completed, sim.planState, sim.startSimulation])
 
   // The dispatch page uses a client-side ambulance simulation. Persist its
   // assignment + selected hospital through the backend so the Control Room
@@ -382,38 +370,28 @@ export default function TrackCase() {
     )
   }
 
-  // ---------- case view ----------
+  // Keep TrackCase 100% synchronized with Operations Workspace (backend case status).
   const cancelled = data.status === 'cancelled'
   const backendIdx = ORDER.indexOf(data.status)
-  const backendAccepted = backendIdx >= 2
   const backendTicked =
     data.status === 'completed'
       ? STEP_TEXT.length
       : backendIdx >= 2
         ? backendIdx + 1
         : 1 // Request received is always done once case exists; Contacting ambulance is active
-  const ticked = cancelled
-    ? sim.ticked
-    : !backendAccepted
-      ? backendTicked
-      : Math.max(backendTicked, sim.ticked)
-  const finished = cancelled || data.status === 'completed' || sim.completed
-  const typeInfo = EMERGENCY_TYPES.find((t) => t.id === data.type)
-
-  // Which workflow status is current: prefer real backend status once accepted, or simulation progression.
-  const viewStatus: CaseStatus = cancelled
-    ? 'cancelled'
-    : !backendAccepted
-      ? data.status
-      : STEP_TEXT[Math.min(STEP_TEXT.length - 1, Math.max(0, ticked - 1))].status
-  const canCancel = !cancelled && !finished && ACTIVE_STATUSES.includes(viewStatus)
-  const head = HEAD[viewStatus]
-
   const lastReal =
     [...data.history]
       .reverse()
       .find((h) => h.status !== 'cancelled')?.status ?? 'waiting'
   const lastIdx = ORDER.indexOf(lastReal)
+  const ticked = cancelled ? lastIdx : backendTicked
+  const finished = cancelled || data.status === 'completed'
+  const typeInfo = EMERGENCY_TYPES.find((t) => t.id === data.type)
+
+  const viewStatus: CaseStatus = cancelled ? 'cancelled' : data.status
+  const canCancel = !cancelled && !finished && ACTIVE_STATUSES.includes(viewStatus)
+  const head = HEAD[viewStatus]
+  void dispatchOutcome
 
   // Step i is ticked once done; the next one is "active".
   const stepState = (i: number): 'done' | 'active' | '' => {

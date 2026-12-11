@@ -31,8 +31,8 @@ driverRouter.get('/driver/requests', requireAuth, requireRole('driver', 'admin')
 
     // Find open pending offer
     const offerRes = await pool.query(
-      `SELECT da.id as attempt_id, da.attempt_no, da.offered_at, da.expires_at, da.via,
-              e.*
+      `SELECT da.id as attempt_id, da.attempt_no, da.offered_at, da.sent_at, da.expires_at, da.via,
+              da.distance_km, da.eta_minutes, e.dispatch_assignee_id, e.*
        FROM dispatch_attempts da
        JOIN emergencies e ON da.emergency_id = e.id
        WHERE da.ambulance_id = $1 AND da.outcome = 'pending' AND da.expires_at > now()
@@ -48,6 +48,10 @@ driverRouter.get('/driver/requests', requireAuth, requireRole('driver', 'admin')
         attemptId: o.attempt_id,
         attemptNo: o.attempt_no,
         expiresAt: new Date(o.expires_at).toISOString(),
+        sentAt: new Date(o.sent_at || o.offered_at).toISOString(),
+        distanceKm: o.distance_km == null ? null : Number(o.distance_km),
+        etaMinutes: o.eta_minutes == null ? null : Number(o.eta_minutes),
+        canAccept: o.dispatch_assignee_id === amb.id,
         via: o.via,
         case: toEmergencyCase(o),
       }

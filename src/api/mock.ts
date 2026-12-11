@@ -468,6 +468,16 @@ export const mockApi: Api = {
     return []
   },
 
+  async retryDispatch(id) {
+    await sleep(150)
+    return { message: `A demo dispatch retry was prepared for ${id}.`, attemptId: `mock-${id}`, expiresAt: new Date(Date.now() + 30000).toISOString() }
+  },
+
+  async designateAmbulance(id, ambulanceId) {
+    await sleep(100)
+    return { emergencyId: id, designatedAmbulanceId: ambulanceId }
+  },
+
   async getDriverRequests() {
     await sleep(100)
     return {

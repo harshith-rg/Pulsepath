@@ -32,6 +32,9 @@ export interface AuthResponse {
 export interface DispatchOfferDetails {
   attemptId: string
   attemptNo: number
+  sentAt?: string
+  distanceKm?: number | null
+  canAccept?: boolean
   emergencyId: string
   caseCode: string
   ambulanceId: string
@@ -46,10 +49,16 @@ export interface DispatchOfferDetails {
 export interface DriverResponseRecord {
   attemptId: string
   attemptNo: number
-  status: 'not_dispatched' | 'pending' | 'accepted' | 'rejected' | 'timed_out'
+  status: 'not_dispatched' | 'pending' | 'accepted' | 'rejected' | 'timed_out' | 'cancelled'
   offeredAt: string
   expiresAt: string | null
   respondedAt: string | null
+  acceptedAt?: string | null
+  reportedAt?: string | null
+  serverNow?: string
+  distanceKm?: number | null
+  etaMinutes?: number | null
+  isDesignated?: boolean
   via: string
   caseId: string
   emergencyId: string
@@ -69,7 +78,8 @@ export interface DriverResponseRecord {
 }
 
 export interface DriverRequestsResponse {
-  pendingOffer: DispatchOfferDetails | null
+  ambulance?: { id: string; label: string; vehicleNumber: string; status: string } | null
+  pendingOffer: (DispatchOfferDetails & { case?: EmergencyCase }) | null
   activeCase: EmergencyCase | null
 }
 
@@ -204,6 +214,8 @@ export interface Api {
   cancelCase(id: string, reason: string): Promise<EmergencyCase>
   completeCase(id: string): Promise<EmergencyCase>
   assignCase(id: string, ambulanceId: string): Promise<EmergencyCase>
+  retryDispatch(id: string): Promise<{ message: string; attemptId: string; expiresAt: string }>
+  designateAmbulance(id: string, ambulanceId: string): Promise<{ emergencyId: string; designatedAmbulanceId: string }>
 
   // Driver
   getDriverRequests(): Promise<DriverRequestsResponse>
@@ -399,10 +411,14 @@ const realApi: Api = {
       method: 'POST',
       body: JSON.stringify({ ambulanceId }),
     }),
+  retryDispatch: (id) =>
+    request<{ message: string; attemptId: string; expiresAt: string }>(`/emergencies/${encodeURIComponent(id)}/retry-dispatch`, { method: 'POST' }),
+  designateAmbulance: (id, ambulanceId) =>
+    request<{ emergencyId: string; designatedAmbulanceId: string }>(`/emergencies/${encodeURIComponent(id)}/designate-ambulance`, { method: 'POST', body: JSON.stringify({ ambulanceId }) }),
 
   // Driver
   getDriverRequests: () => request<DriverRequestsResponse>('/driver/requests'),
-  listDriverResponses: () => request<DriverResponseRecord[]>('/admin/dispatch-responses'),
+  listDriverResponses: () => request<DriverResponseRecord[]>('/driver-responses'),
   updateDriverJourney: (caseId, status) =>
     request<{ case: EmergencyCase }>(`/driver/cases/${encodeURIComponent(caseId)}/status`, {
       method: 'PATCH',

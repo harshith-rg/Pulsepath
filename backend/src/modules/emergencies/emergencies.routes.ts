@@ -12,9 +12,10 @@ import {
   type ActorInfo,
 } from './emergencies.service'
 import { EMERGENCY_TYPES, type CaseStatus, type EmergencyTypeId, type Severity } from '../../types/contract'
-import { forbidden } from '../../utils/errors'
-import { emitToRoom } from '../../realtime/events'
+import { forbidden, badRequest, notFound } from '../../utils/errors'
+import { emitToRoom, emitToAll } from '../../realtime/events'
 import { pool } from '../../db/pool'
+import { offerNext } from '../dispatch/engine'
 
 export const emergenciesRouter = Router()
 
@@ -65,6 +66,7 @@ emergenciesRouter.post(
         [alertMessage, result.id]
       )
       emitToRoom('role:admin', 'case:created', { caseId: result.id, emergency: result })
+      emitToAll('emergency:new', { caseId: result.id, emergency: result })
       emitToRoom('role:admin', 'alert:new', { id: alert.rows[0].id, type: 'emergency_reported', message: alertMessage, emergencyId: result.id, targetRole: 'admin', createdAt: alert.rows[0].created_at })
       res.status(201).json(result)
     } catch (err) {
@@ -72,6 +74,56 @@ emergenciesRouter.post(
     }
   }
 )
+
+emergenciesRouter.post('/emergencies/:id/designate-ambulance', optionalAuth, async (req, res, next) => {
+  try {
+    if (req.user && req.user.role !== 'admin') throw forbidden('Only a dispatcher can designate an ambulance.')
+    const schema = z.object({ ambulanceId: z.string().uuid() })
+    const { ambulanceId } = schema.parse(req.body)
+    const updated = await pool.connect()
+    try {
+      await updated.query('BEGIN')
+      const emergency = await updated.query(
+        `SELECT id, case_code, dispatch_assignee_id FROM emergencies
+         WHERE id::text = $1 OR case_code = $1 FOR UPDATE`,
+        [req.params.id]
+      )
+      if (!emergency.rows[0]) throw notFound('Emergency')
+      const pending = await updated.query(
+        `SELECT id FROM dispatch_attempts
+         WHERE emergency_id = $1 AND ambulance_id = $2 AND outcome = 'pending' AND expires_at > now()
+         LIMIT 1`,
+        [emergency.rows[0].id, ambulanceId]
+      )
+      if (!pending.rows[0]) throw badRequest('This ambulance has no active pending request for this emergency.')
+      await updated.query(
+        `UPDATE emergencies SET dispatch_assignee_id = $1, updated_at = now() WHERE id = $2`,
+        [ambulanceId, emergency.rows[0].id]
+      )
+      await updated.query('COMMIT')
+      emitToAll('request:update', {
+        attemptId: pending.rows[0].id, caseId: emergency.rows[0].case_code,
+        ambulanceId, status: 'pending',
+      })
+      res.json({ emergencyId: emergency.rows[0].id, designatedAmbulanceId: ambulanceId })
+    } catch (err) {
+      await updated.query('ROLLBACK')
+      throw err
+    } finally { updated.release() }
+  } catch (err) { next(err) }
+})
+
+emergenciesRouter.post('/emergencies/:id/retry-dispatch', optionalAuth, async (req, res, next) => {
+  try {
+    if (req.user && req.user.role !== 'admin') throw forbidden('Only a dispatcher can retry dispatch.')
+    const result = await offerNext(req.params.id)
+    if (!result) {
+      res.status(409).json({ message: 'No eligible ambulance is currently available. Check the fleet and try again.' })
+      return
+    }
+    res.status(202).json({ message: 'A new dispatch round has been sent.', attemptId: result.attemptId, expiresAt: result.expiresAt.toISOString() })
+  } catch (err) { next(err) }
+})
 
 emergenciesRouter.get('/emergencies', requireAuth, requireRole('admin', 'hospital'), async (req, res, next) => {
   try {

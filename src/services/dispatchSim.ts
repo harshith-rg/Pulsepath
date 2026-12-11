@@ -1,9 +1,9 @@
 /**
  * Emergency dispatch simulation shared by the Ambulance Dispatch page and Live Tracking.
  *
- * Both pages use the same case, automatic nearest-ambulance assignment, Dijkstra road
- * routing and movement model. The nearest available ambulance is assigned as soon as
- * its route is ready. The user starts/restarts the animated journey with Start Simulation.
+ * Both pages use the same backend-confirmed ambulance assignment, Dijkstra road
+ * routing and movement model. The route is planned only after the dispatch engine
+ * records the accepted driver. The user starts/restarts movement with Start Simulation.
  * The workflow timeline then ticks through dispatch, patient arrival and hospital handover.
  *
  * The real ETA (with live traffic when a TomTom / Google key is set) is replayed at
@@ -14,7 +14,7 @@ import fleetDataset from '../data/bengaluru_ambulances_demo.json'
 import { chooseNearestAmbulance } from './autoDispatch'
 import { computeDispatchRoutes, pointAlongPath, type LatLngTuple, type RouteSegment } from './dispatchRouting'
 import { haversineM } from './roadGraph'
-import type { Hospital } from '../types/contract'
+import type { AssignedAmbulance, Hospital } from '../types/contract'
 
 /** Gap between two ticked steps. */
 export const STEP_MS = 2500
@@ -125,21 +125,38 @@ async function fetchOsrmLeg(from: { lat: number; lng: number }, to: { lat: numbe
  * 2. Dijkstra road route + live traffic (TomTom / Google when keyed) from that ambulance to the emergency.
  * Never rejects: if road geometry cannot be computed, it returns no route rather than drawing a misleading straight line.
  */
-export function planDispatch(caseId: string, pickup: { lat: number; lng: number }, createdAtMs: number): Promise<DispatchPlan | null> {
-  if (planCache.has(caseId)) return Promise.resolve(planCache.get(caseId) ?? null)
-  const pending = planPending.get(caseId)
+function resolveAssignedAmbulance(assigned: AssignedAmbulance): FleetAmbulance | null {
+  const matched = demoFleet().find((unit) => unit.id === assigned.id || unit.vehicleNumber === assigned.vehicleNumber)
+  const lat = assigned.lat ?? matched?.lat
+  const lng = assigned.lng ?? matched?.lng
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
+  return {
+    id: assigned.id, label: assigned.label || matched?.label || assigned.id,
+    vehicleNumber: assigned.vehicleNumber || matched?.vehicleNumber || 'Not provided',
+    driver: assigned.driverFirstName || matched?.driver || 'Assigned driver',
+    driverFirstName: assigned.driverFirstName || matched?.driverFirstName || 'Driver',
+    type: matched?.type || 'Basic Life Support (BLS)', lat: lat as number, lng: lng as number, status: 'On assignment',
+  }
+}
+
+export function planDispatch(caseId: string, pickup: { lat: number; lng: number }, createdAtMs: number, assignedAmbulance?: AssignedAmbulance): Promise<DispatchPlan | null> {
+  const cacheKey = `${caseId}:${assignedAmbulance?.id || 'auto'}`
+  if (planCache.has(cacheKey)) return Promise.resolve(planCache.get(cacheKey) ?? null)
+  const pending = planPending.get(cacheKey)
   if (pending) return pending
   const task = (async () => {
     const fleet = demoFleet()
-    // Assign a nearest available unit immediately; refine the choice with Dijkstra
-    // if the road graph responds quickly. A slow Overpass endpoint must not block dispatch.
-    const immediate = nearbyAmbulances(pickup, 1)[0]
+    // Route from the exact backend-accepted ambulance when the dispatch engine
+    // has confirmed one. Only non-backend/demo callers use local nearest selection.
+    const assignedUnit = assignedAmbulance ? resolveAssignedAmbulance(assignedAmbulance) : null
+    if (assignedAmbulance && !assignedUnit) return null
+    const immediate = assignedUnit || nearbyAmbulances(pickup, 1)[0]
     if (!immediate) return null
-    const choice = await Promise.race([
+    const choice = assignedUnit ? null : await Promise.race([
       chooseNearestAmbulance(pickup, fleet, undefined, new Date(createdAtMs)).catch(() => null),
       new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
     ])
-    const unit = (choice && fleet.find((u) => u.id === choice.ambulanceId)) || immediate
+    const unit = assignedUnit || (choice && fleet.find((u) => u.id === choice.ambulanceId)) || immediate
     const considered = choice?.considered ?? 1
     try {
       const r = await Promise.race([
@@ -160,9 +177,9 @@ export function planDispatch(caseId: string, pickup: { lat: number; lng: number 
         return { ambulance: unit, ...road, travelMs: clamp((road.etaMin * 60_000) / TRAVEL_SPEEDUP, MIN_TRAVEL_MS, MAX_TRAVEL_MS), method: 'osrm-fallback' as const, considered, trafficLive: false, trafficDelayMin: 0, trafficLabel: 'Road route fallback (OSRM)' }
       } catch { return null }
     }
-  })().then((plan) => { planCache.set(caseId, plan); return plan })
-  planPending.set(caseId, task)
-  task.finally(() => planPending.delete(caseId))
+  })().then((plan) => { planCache.set(cacheKey, plan); return plan })
+  planPending.set(cacheKey, task)
+  task.finally(() => planPending.delete(cacheKey))
   return task
 }
 
@@ -205,8 +222,11 @@ export function useDispatchSimulation(input: {
   /** stop the clock (cancelled cases) */
   frozen?: boolean
   hospital?: Hospital
+  assignedAmbulance?: AssignedAmbulance
+  /** Keep the map unassigned until the server confirms the accepted driver. */
+  waitForAssignedAmbulance?: boolean
 }): DispatchSim {
-  const { caseId, createdAt, frozen, hospital } = input
+  const { caseId, createdAt, frozen, hospital, assignedAmbulance, waitForAssignedAmbulance } = input
   const pLat = input.pickup?.lat
   const pLng = input.pickup?.lng
   const createdMs = createdAt ? new Date(createdAt).getTime() : NaN
@@ -234,11 +254,12 @@ export function useDispatchSimulation(input: {
     setSimulationStartMs(null)
     setWorkflowStartMs(Date.now())
     setNow(Date.now())
-    planDispatch(caseId as string, { lat: pLat as number, lng: pLng as number }, createdMs)
+    if (waitForAssignedAmbulance && !assignedAmbulance) { setPlan(null); setPlanState('loading'); return () => { alive = false } }
+    planDispatch(caseId as string, { lat: pLat as number, lng: pLng as number }, createdMs, assignedAmbulance)
       .then((p) => { if (alive) { setPlan(p); setPlanState(p ? 'ready' : 'none') } })
       .catch(() => { if (alive) setPlanState('none') })
     return () => { alive = false }
-  }, [valid, caseId, pLat, pLng, createdMs])
+  }, [valid, caseId, pLat, pLng, createdMs, assignedAmbulance?.id, assignedAmbulance?.vehicleNumber, assignedAmbulance?.lat, assignedAmbulance?.lng, assignedAmbulance?.driverFirstName, waitForAssignedAmbulance])
 
   useEffect(() => {
     if (!plan || !hospital || !Number.isFinite(hospital.lat) || !Number.isFinite(hospital.lng)) { setHospitalPlan(null); return }

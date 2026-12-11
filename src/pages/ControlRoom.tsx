@@ -11,7 +11,8 @@ import {
   findRecommendedAmbulance,
   calculateDistanceKm,
 } from '../services/emergencyStore'
-import { api, type HospitalRecommendationResult } from '../api/client'
+import { api, type DriverResponseRecord, type HospitalRecommendationResult } from '../api/client'
+import './driver-response.css'
 import { onSocketEvent, subscribeConnectionState } from '../realtime/socket'
 import { emergencyCaseToRecord } from '../services/caseAdapter'
 import { bengaluruHospitals, hospitalCapacity } from '../data/bengaluru'
@@ -164,6 +165,9 @@ export default function ControlRoom() {
   const [selectedEmergency, setSelectedEmergency] = useState<EmergencyRecord | null>(null)
   const [assigningEmergency, setAssigningEmergency] = useState<EmergencyRecord | null>(null)
   const [recommendedHospitalRoute, setRecommendedHospitalRoute] = useState<{ caseId: string; rec: HospitalRecommendationResult } | null>(null)
+  const [dispatchRecords, setDispatchRecords] = useState<DriverResponseRecord[]>([])
+  const [dispatchActionError, setDispatchActionError] = useState('')
+  const [retryingDispatch, setRetryingDispatch] = useState(false)
 
   // Simulation timer for animated ambulance movement demo
   const [simulatingCaseId, setSimulatingCaseId] = useState<string | null>(null)
@@ -216,6 +220,12 @@ export default function ControlRoom() {
       backendSeenIds.current = new Set(records.map((record) => record.id))
       setEmergencies(records.map(withLocal))
     }).catch((e) => console.debug('Backend fetch in ControlRoom:', e))
+
+    const refreshDispatchRecords = () => api.listDriverResponses().then(setDispatchRecords).catch((e) => console.debug('Dispatch response refresh:', e))
+    void refreshDispatchRecords()
+    const dispatchPoll = window.setInterval(refreshDispatchRecords, 2000)
+    const dispatchEvents = ['dispatch:offered', 'dispatch:accepted', 'dispatch:timeout', 'dispatch:cancelled', 'request:update', 'emergency:resolved'] as const
+    const dispatchUnsubs = dispatchEvents.map((event) => onSocketEvent(event as any, refreshDispatchRecords, null))
 
     // Socket events are the fast path. Polling is a recovery path for a temporarily
     // disconnected control-room tab so new emergencies still appear and alert.
@@ -270,6 +280,8 @@ export default function ControlRoom() {
 
     return () => {
       window.clearInterval(recoveryPoll)
+      window.clearInterval(dispatchPoll)
+      dispatchUnsubs.forEach((unsub) => unsub())
       unsubscribe()
       unsubCreated()
       unsubAlert()
@@ -324,6 +336,14 @@ export default function ControlRoom() {
     // loadState is stable enough for this one-shot trigger
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [emergencies, fleet, autoAssign, autoTick])
+
+  const selectedDispatchRows = selectedEmergency
+    ? dispatchRecords.filter((row) => row.caseId === selectedEmergency.id)
+    : []
+  const selectedAcceptedOffer = selectedDispatchRows.find((row) => row.status === 'accepted')
+  const selectedPendingOffer = selectedDispatchRows.find((row) => row.status === 'pending')
+  const selectedNoResponse = selectedDispatchRows.length > 0 && !selectedAcceptedOffer &&
+    selectedDispatchRows.every((row) => row.status === 'timed_out' || row.status === 'cancelled' || row.status === 'rejected')
 
   // Top KPIs
   const counts = useMemo(() => {
@@ -1148,6 +1168,27 @@ export default function ControlRoom() {
               {/* Assigned Ambulance Info & Simulated Movement Button */}
               <div className="dossier-card amb-dispatch-card">
                 <h4>Ambulance Dispatch Coordination</h4>
+                {(selectedAcceptedOffer || selectedPendingOffer || selectedNoResponse) && <div className="cr-driver-dispatch-status">
+                  {selectedAcceptedOffer ? <>
+                    <span className="cr-driver-status accepted">✓ Driver accepted</span>
+                    <strong>{selectedAcceptedOffer.driverName} · {selectedAcceptedOffer.ambulanceLabel}</strong>
+                    <small>Request sent {new Date(selectedAcceptedOffer.offeredAt).toLocaleTimeString('en-IN')} · Accepted {new Date(selectedAcceptedOffer.acceptedAt || selectedAcceptedOffer.respondedAt || '').toLocaleTimeString('en-IN')}</small>
+                  </> : selectedPendingOffer ? <>
+                    <span className="cr-driver-status pending">Awaiting driver</span>
+                    <strong>{selectedPendingOffer.driverName} · {selectedPendingOffer.ambulanceLabel}</strong>
+                    <small>Request sent {new Date(selectedPendingOffer.offeredAt).toLocaleTimeString('en-IN')} · {selectedPendingOffer.distanceKm?.toFixed(1) ?? '—'} km · ETA {selectedPendingOffer.etaMinutes ?? '—'} min</small>
+                  </> : selectedNoResponse ? <>
+                    <span className="cr-driver-status expired">No response</span>
+                    <small>All driver requests expired. Reassign or retry this emergency.</small>
+                    <button type="button" className="cr-primary" disabled={retryingDispatch} onClick={async () => {
+                      setRetryingDispatch(true); setDispatchActionError('')
+                      try { await api.retryDispatch(selectedEmergency.id); setDispatchRecords(await api.listDriverResponses()) }
+                      catch (e) { setDispatchActionError(e instanceof Error ? e.message : 'Could not retry dispatch.') }
+                      finally { setRetryingDispatch(false) }
+                    }}>{retryingDispatch ? 'Reassigning…' : 'Reassign / retry'}</button>
+                  </> : null}
+                  {dispatchActionError && <small role="alert">{dispatchActionError}</small>}
+                </div>}
                 {selectedEmergency.assignedAmbulance ? (
                   <>
                   <div className="assigned-amb-box">

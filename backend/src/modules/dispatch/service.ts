@@ -1,4 +1,5 @@
 import { pool, withTransaction } from '../../db/pool'
+import { env } from '../../config/env'
 import { conflict, forbidden, notFound } from '../../utils/errors'
 import { logger } from '../../utils/logger'
 import { changeStatus } from '../emergencies/stateMachine'
@@ -6,7 +7,7 @@ import { getEmergencyCase } from '../emergencies/emergencies.service'
 import { recommendHospital } from '../routing/recommend'
 import { cancelAttemptTimeout } from './scheduler'
 import { offerNext } from './engine'
-import { emitToRoom } from '../../realtime/events'
+import { emitToRoom, emitToAll } from '../../realtime/events'
 import type { EmergencyCase } from '../../types/contract'
 
 export async function acceptAttempt(
@@ -15,46 +16,45 @@ export async function acceptAttempt(
 ): Promise<EmergencyCase> {
   let caseCode: string = ''
   let ambulanceId: string = ''
-  let ambulanceLabel: string = ''
-  let vehicleNumber: string | null = null
-  let driverId: string | null = null
-  let driverName: string | null = null
-  let driverPhone: string | null = null
   let hospitalId: string | null = null
   let etaMinutes: number = 0
   let emergencyType: string = ''
   let severity: string = ''
   let preAlertId: string | null = null
   let preAlertCreatedAt: string | null = null
+  let cancelledAttempts: Array<{ id: string; ambulance_id: string }> = []
 
   await withTransaction(async (client) => {
-    // 1. Lock dispatch attempt FOR UPDATE
+    // Lock the emergency FIRST, then its request row. This consistent lock order
+    // prevents deadlocks when two different ambulance offers are accepted together.
+    const ownerRes = await client.query('SELECT emergency_id FROM dispatch_attempts WHERE id = $1', [attemptId])
+    if (ownerRes.rows.length === 0) throw notFound('Dispatch attempt')
+    const emergencyId = ownerRes.rows[0].emergency_id
+    const caseLock = await client.query(
+      'SELECT assigned_ambulance_id, status FROM emergencies WHERE id = $1 FOR UPDATE',
+      [emergencyId]
+    )
+    if (caseLock.rows.length === 0) throw notFound('Emergency')
+
+    // With the emergency lock held, no competing acceptance can update this batch.
     const attemptRes = await client.query(
       `SELECT da.id, da.emergency_id, da.ambulance_id, da.attempt_no, da.outcome, da.expires_at,
-              e.case_code, e.pickup_lat, e.pickup_lng, e.pickup_address, e.reporter_name, e.reporter_phone, e.description, e.type, e.severity, e.status as case_status,
-              a.label as amb_label, a.vehicle_number as amb_vehicle_number, a.driver_id, a.status as amb_status,
-              u.name as driver_name, u.phone as driver_phone
+              e.case_code, e.pickup_lat, e.pickup_lng, e.pickup_address, e.reporter_name, e.reporter_phone, e.description, e.type, e.severity, e.status as case_status, e.dispatch_assignee_id,
+              a.label as amb_label, a.vehicle_number as amb_vehicle_number, a.driver_id, a.status as amb_status
        FROM dispatch_attempts da
        JOIN emergencies e ON da.emergency_id = e.id
        JOIN ambulances a ON da.ambulance_id = a.id
-       LEFT JOIN users u ON a.driver_id = u.id
        WHERE da.id = $1
-       FOR UPDATE OF da, e, a`,
+       FOR UPDATE OF da`,
       [attemptId]
     )
-
-    if (attemptRes.rows.length === 0) {
-      throw notFound('Dispatch attempt')
-    }
-
+    if (attemptRes.rows.length === 0) throw notFound('Dispatch attempt')
     const row = attemptRes.rows[0]
+    if (caseLock.rows[0]?.assigned_ambulance_id || ['assigned','en_route','reached_patient','heading_to_hospital','handed_over','completed','cancelled'].includes(caseLock.rows[0]?.status)) {
+      throw conflict('Another ambulance has already accepted this emergency.')
+    }
     caseCode = row.case_code
     ambulanceId = row.ambulance_id
-    ambulanceLabel = row.amb_label
-    vehicleNumber = row.amb_vehicle_number || null
-    driverId = row.driver_id || null
-    driverName = row.driver_name || null
-    driverPhone = row.driver_phone || null
     emergencyType = row.type
     severity = row.severity
 
@@ -64,23 +64,24 @@ export async function acceptAttempt(
       throw conflict('Offer has expired or was already answered.')
     }
 
-    // 3. Driver authorization
-    if (actorUserId && row.driver_id && row.driver_id !== actorUserId) {
-      // Check if actor is an admin
-      const userRes = await client.query('SELECT role FROM users WHERE id = $1', [actorUserId])
-      const userRole = userRes.rows[0]?.role
-      if (userRole !== 'admin') {
-        throw forbidden('You are not authorized to accept this dispatch offer.')
-      }
-    }
+    // Public demo acceptance: any listed ambulance can accept without a driver login.
+    // The emergency row lock guarantees that only the first valid acceptance wins.
 
-    // 4. Mark attempt accepted
+    // 4. Mark attempt accepted. The emergency row lock above serializes competing accepts.
     await client.query(
       `UPDATE dispatch_attempts
-       SET outcome = 'accepted', responded_at = now()
+       SET outcome = 'accepted', responded_at = now(), accepted_at = now()
        WHERE id = $1`,
       [attemptId]
     )
+
+    // Cancel every other outstanding driver request for this case immediately.
+    const cancelledRes = await client.query(
+      `UPDATE dispatch_attempts SET outcome = 'cancelled', responded_at = now()
+       WHERE emergency_id = $1 AND id <> $2 AND outcome = 'pending'
+       RETURNING id, ambulance_id`, [row.emergency_id, attemptId]
+    )
+    cancelledAttempts = cancelledRes.rows
 
     // 5. Run hospital recommendation pipeline
     const pickup = { lat: Number(row.pickup_lat), lng: Number(row.pickup_lng) }
@@ -93,7 +94,7 @@ export async function acceptAttempt(
 
     const chosenHospital = recResult.recommended?.hospital
     hospitalId = chosenHospital ? chosenHospital.id : null
-    etaMinutes = Math.max(1, Math.round(recResult.etaMinutes || 10))
+    etaMinutes = Math.max(1, Math.round(Number(recResult.etaMinutes) || 10))
 
     // 6. Mark ambulance busy
     await client.query(
@@ -105,6 +106,7 @@ export async function acceptAttempt(
     await client.query(
       `UPDATE emergencies
        SET assigned_ambulance_id = $1,
+           dispatch_assignee_id = $1,
            hospital_id = $2,
            hospital_reason = $3,
            eta_minutes = $4,
@@ -174,32 +176,49 @@ export async function acceptAttempt(
 
   // Cancel in-memory timer
   cancelAttemptTimeout(attemptId)
+  for (const pending of cancelledAttempts) {
+    cancelAttemptTimeout(pending.id)
+    emitToRoom(`driver:${pending.ambulance_id}`, 'dispatch:cancelled', { attemptId: pending.id, caseId: caseCode, reason: 'Another driver accepted the request.' })
+    emitToRoom('role:admin', 'dispatch:cancelled', { attemptId: pending.id, caseId: caseCode, ambulanceId: pending.ambulance_id })
+  }
+  if (cancelledAttempts.length) {
+    await pool.query(
+      `UPDATE call_sessions SET status = 'completed', ended_at = now(), end_reason = 'another_driver_accepted'
+       WHERE dispatch_attempt_id = ANY($1::uuid[]) AND status IN ('ringing', 'in_progress')`,
+      [cancelledAttempts.map(item => item.id)]
+    )
+  }
 
   // POST-COMMIT EMITS
-  const acceptedPayload = {
+  emitToRoom(`driver:${ambulanceId}`, 'dispatch:accepted', {
     attemptId,
     caseId: caseCode,
     ambulanceId,
-    ambulanceLabel,
-    vehicleNumber,
-    driverId: actorUserId || driverId || undefined,
-    driverName,
-    driverPhone,
-    emergencyType,
-    severity,
-  }
-  emitToRoom(`driver:${ambulanceId}`, 'dispatch:accepted', acceptedPayload)
-  emitToRoom('role:admin', 'dispatch:accepted', acceptedPayload)
-  emitToRoom(`case:${caseCode}`, 'dispatch:accepted', acceptedPayload)
+    driverId: actorUserId || undefined,
+  })
 
-  const statusPayload = {
+  emitToRoom('role:admin', 'dispatch:accepted', {
+    attemptId, caseId: caseCode, ambulanceId, driverId: actorUserId || undefined,
+  })
+
+  emitToAll('emergency:resolved', {
+    caseId: caseCode, ambulanceId, outcome: 'accepted',
+  })
+  emitToAll('request:update', {
+    attemptId, caseId: caseCode, ambulanceId, status: 'accepted', respondedAt: new Date().toISOString(),
+  })
+  for (const pending of cancelledAttempts) {
+    emitToAll('request:update', {
+      attemptId: pending.id, caseId: caseCode, ambulanceId: pending.ambulance_id, status: 'cancelled',
+    })
+  }
+
+  emitToRoom('role:admin', 'case:status', {
     caseId: caseCode,
-    status: 'assigned' as const,
+    status: 'assigned',
     note: `Ambulance assigned to case ${caseCode}`,
     timestamp: new Date().toISOString(),
-  }
-  emitToRoom('role:admin', 'case:status', statusPayload)
-  emitToRoom(`case:${caseCode}`, 'case:status', statusPayload)
+  })
 
   if (hospitalId) {
     if (preAlertId) {
@@ -279,9 +298,9 @@ export async function rejectAttempt(
     // Mark attempt rejected
     await client.query(
       `UPDATE dispatch_attempts
-       SET outcome = 'rejected', responded_at = now()
+       SET outcome = 'rejected', responded_at = now(), rejection_reason = $2
        WHERE id = $1`,
-      [attemptId]
+      [attemptId, reason || 'Driver unavailable']
     )
 
     // Record history
@@ -318,11 +337,14 @@ export async function rejectAttempt(
     [attemptId]
   )
 
-  // Proceed immediately to next candidate
-  try {
-    await offerNext(caseCode)
-  } catch (err) {
-    logger.error({ err, caseCode }, 'Failed to offer next candidate after reject')
+  // Wait until every driver in this request batch has responded before starting another batch.
+  const stillPending = await pool.query(
+    `SELECT 1 FROM dispatch_attempts da JOIN emergencies e ON e.id = da.emergency_id
+     WHERE e.case_code = $1 AND da.outcome = 'pending' LIMIT 1`, [caseCode]
+  )
+  if (stillPending.rows.length === 0) {
+    try { await offerNext(caseCode) }
+    catch (err) { logger.error({ err, caseCode }, 'Failed to offer next candidate after rejection batch') }
   }
 }
 
@@ -350,10 +372,10 @@ export async function timeoutAttempt(attemptId: string): Promise<void> {
     caseCode = row.case_code
     ambulanceId = row.ambulance_id
 
-    // Mark attempt timed_out
+    // Mark attempt expired
     await client.query(
       `UPDATE dispatch_attempts
-       SET outcome = 'timed_out', responded_at = now()
+       SET outcome = 'expired', responded_at = now()
        WHERE id = $1`,
       [attemptId]
     )
@@ -378,9 +400,12 @@ export async function timeoutAttempt(attemptId: string): Promise<void> {
     emitToRoom('role:admin', 'dispatch:timeout', {
       attemptId, caseId: caseCode, ambulanceId,
     })
+    emitToAll('request:update', {
+      attemptId, caseId: caseCode, ambulanceId, status: 'expired', respondedAt: new Date().toISOString(),
+    })
     emitToRoom('role:admin', 'alert:new', {
       id: attemptId, type: 'dispatch',
-      message: `Driver response timeout for ${caseCode}. Searching for the next available ambulance.`,
+      message: `All nearby driver requests expired for ${caseCode}. Dispatcher action required.`,
       emergencyId: caseCode, targetRole: 'admin', createdAt: new Date().toISOString(),
     })
 
@@ -392,11 +417,60 @@ export async function timeoutAttempt(attemptId: string): Promise<void> {
       [attemptId]
     )
 
-    // Offer next candidate
+    // Close the batch only when every parallel request has expired. Do not
+    // silently start another round: the dispatcher must explicitly reassign/retry.
+    const stillPending = await pool.query(
+      `SELECT 1 FROM dispatch_attempts da JOIN emergencies e ON e.id = da.emergency_id
+       WHERE e.case_code = $1 AND da.outcome = 'pending' LIMIT 1`, [caseCode]
+    )
+    if (stillPending.rows.length === 0) {
+      const emergency = await pool.query(
+        `SELECT id, case_code FROM emergencies WHERE case_code = $1 LIMIT 1`, [caseCode]
+      )
+      if (emergency.rows[0]) {
+        emitToAll('emergency:resolved', {
+          emergencyId: emergency.rows[0].id, caseId: caseCode, outcome: 'expired',
+          message: 'No driver accepted within the response window. Reassign or retry dispatch.',
+        })
+        emitToRoom('role:admin', 'alert:new', {
+          id: attemptId, type: 'dispatch',
+          message: `No response for ${caseCode}. All nearby driver requests expired; dispatcher action required.`,
+          emergencyId: emergency.rows[0].id, targetRole: 'admin', createdAt: new Date().toISOString(),
+        })
+      }
+    }
+  }
+}
+
+
+// On backend restart, repair the latest 20 waiting/offered demo emergencies too.
+// This prevents old rows with no dispatch attempt from remaining "Awaiting ambulance".
+export async function reconcileRecentDemoEmergencies(): Promise<void> {
+  if (!env.SIMULATION_ENABLED) return
+  const recent = await pool.query(
+    `SELECT e.id, e.case_code
+     FROM emergencies e
+     WHERE e.status IN ('waiting', 'offered')
+       AND e.assigned_ambulance_id IS NULL
+     ORDER BY e.created_at DESC
+     LIMIT 20`
+  )
+  for (const emergency of recent.rows) {
     try {
-      await offerNext(caseCode)
+      const pending = await pool.query(
+        `SELECT id FROM dispatch_attempts
+         WHERE emergency_id = $1 AND outcome = 'pending' AND expires_at > now()
+         ORDER BY attempt_no ASC`,
+        [emergency.id]
+      )
+      if (pending.rows.length) {
+        // Existing pending offers retain their original server-side expiry.
+        // Never auto-accept after restart; the driver must explicitly respond.
+      } else {
+        await offerNext(emergency.case_code)
+      }
     } catch (err) {
-      logger.error({ err, caseCode }, 'Failed to offer next candidate after timeout')
+      logger.error({ err, caseCode: emergency.case_code }, 'Failed to reconcile recent demo emergency')
     }
   }
 }

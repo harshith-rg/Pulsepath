@@ -116,62 +116,56 @@ describe('Phase 5: Dispatch Engine & Concurrency', () => {
     expect(res.body.error.code).toBe('CONFLICT')
   })
 
-  it('Reject chain walks candidates in ranking order', async () => {
-    // Take any leftover available ambulances offline to isolate ranking test
+  it('Dispatches a parallel nearby batch and first acceptance cancels remaining requests', async () => {
     await pool.query("UPDATE ambulances SET status = 'offline' WHERE status = 'available'")
-
-    // Seed 3 ambulances at increasing distances from pickup
     const d3 = await seedUser({ email: 'driver3@aidflow.demo', role: 'driver', name: 'Driver Three' })
     const d4 = await seedUser({ email: 'driver4@aidflow.demo', role: 'driver', name: 'Driver Four' })
     const d5 = await seedUser({ email: 'driver5@aidflow.demo', role: 'driver', name: 'Driver Five' })
+    const ambA = await seedAmbulance({ label: 'AMB-RANK-A', lat: 12.9717, lng: 77.5947, driverId: d3.id })
+    const ambB = await seedAmbulance({ label: 'AMB-RANK-B', lat: 12.98, lng: 77.60, driverId: d4.id })
+    await seedAmbulance({ label: 'AMB-RANK-C', lat: 13.01, lng: 77.62, driverId: d5.id })
+    await seedAmbulance({ label: 'AMB-RANK-D', lat: 13.05, lng: 77.65 })
+    await seedAmbulance({ label: 'AMB-RANK-E', lat: 13.08, lng: 77.68 })
 
-    const ambA = await seedAmbulance({ label: 'AMB-RANK-A', lat: 12.9717, lng: 77.5947, driverId: d3.id }) // closest (~0.1km)
-    const ambB = await seedAmbulance({ label: 'AMB-RANK-B', lat: 12.98, lng: 77.60, driverId: d4.id }) // medium (~1.5km)
-    const ambC = await seedAmbulance({ label: 'AMB-RANK-C', lat: 13.01, lng: 77.62, driverId: d5.id }) // farthest (~6km)
-
-    const createRes = await request(app)
-      .post('/emergencies')
-      .send({
-        type: 'breathing',
-        reporterName: 'Walk Patient',
-        reporterPhone: '9888555666',
-        pickup: { lat: 12.9716, lng: 77.5946 },
-      })
+    const createRes = await request(app).post('/emergencies').send({
+      type: 'breathing', reporterName: 'Parallel Patient', reporterPhone: '9888555666',
+      pickup: { lat: 12.9716, lng: 77.5946 },
+    })
     const caseId = createRes.body.id
+    const offer = await offerNext(caseId)
+    expect(offer).not.toBeNull()
 
-    // Offer 1 -> should be closest ambA
-    const offer1 = await offerNext(caseId)
-    expect(offer1!.ambulanceId).toBe(ambA)
+    const batch = await pool.query(
+      `SELECT da.id, da.ambulance_id, a.driver_id
+       FROM dispatch_attempts da JOIN ambulances a ON a.id = da.ambulance_id
+       WHERE da.emergency_id = (SELECT id FROM emergencies WHERE case_code = $1)
+         AND da.outcome = 'pending' ORDER BY da.attempt_no`,
+      [caseId]
+    )
+    expect(batch.rows.length).toBe(5)
+    expect(batch.rows[0].ambulance_id).toBe(ambA)
+    expect(batch.rows[1].ambulance_id).toBe(ambB)
 
-    // Reject 1
-    await request(app)
-      .post(`/dispatch/${offer1!.attemptId}/reject`)
+    const accepted = await request(app)
+      .post(`/requests/${batch.rows[0].id}/accept`)
       .set('Authorization', `Bearer ${d3.token}`)
-      .send({ reason: 'Flat tire' })
+    expect(accepted.status).toBe(200)
 
-    // Next offer -> should be ambB
-    const offer2Res = await pool.query(
-      `SELECT * FROM dispatch_attempts WHERE emergency_id = (SELECT id FROM emergencies WHERE case_code = $1) AND outcome = 'pending'`,
-      [caseId]
-    )
-    expect(offer2Res.rows.length).toBe(1)
-    expect(offer2Res.rows[0].ambulance_id).toBe(ambB)
-
-    // Reject 2
-    await request(app)
-      .post(`/dispatch/${offer2Res.rows[0].id}/reject`)
+    const secondAttempt = await request(app)
+      .post(`/requests/${batch.rows[1].id}/accept`)
       .set('Authorization', `Bearer ${d4.token}`)
+    expect(secondAttempt.status).toBe(409)
 
-    // Next offer -> should be ambC
-    const offer3Res = await pool.query(
-      `SELECT * FROM dispatch_attempts WHERE emergency_id = (SELECT id FROM emergencies WHERE case_code = $1) AND outcome = 'pending'`,
+    const outcomes = await pool.query(
+      `SELECT outcome FROM dispatch_attempts
+       WHERE emergency_id = (SELECT id FROM emergencies WHERE case_code = $1)
+       ORDER BY attempt_no`,
       [caseId]
     )
-    expect(offer3Res.rows.length).toBe(1)
-    expect(offer3Res.rows[0].ambulance_id).toBe(ambC)
+    expect(outcomes.rows.map((r) => r.outcome)).toEqual(['accepted', 'cancelled', 'cancelled', 'cancelled', 'cancelled'])
   })
 
-  it('Sweeper expires an offer and transitions attempt to timed_out', async () => {
+  it('Sweeper expires an offer and transitions attempt to expired', async () => {
     // Take previous ambulances offline to isolate
     await pool.query("UPDATE ambulances SET status = 'offline' WHERE status = 'available'")
 
@@ -202,7 +196,7 @@ describe('Phase 5: Dispatch Engine & Concurrency', () => {
     expect(swept).toBeGreaterThanOrEqual(1)
 
     const checkRes = await pool.query('SELECT outcome FROM dispatch_attempts WHERE id = $1', [offer!.attemptId])
-    expect(checkRes.rows[0].outcome).toBe('timed_out')
+    expect(checkRes.rows[0].outcome).toBe('expired')
   })
 
   it('Manual assign during pending offer overrides the offer and cancels it', async () => {

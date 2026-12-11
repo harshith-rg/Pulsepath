@@ -3,6 +3,9 @@ import type { CaseStatus, EmergencyCase, LatLng, Role } from '../types/contract'
 import { logger } from '../utils/logger'
 
 export interface EventPayloads {
+  'emergency:new': { caseId: string; emergency: EmergencyCase }
+  'request:update': { attemptId: string; caseId: string; ambulanceId: string; status: string; respondedAt?: string; expiresAt?: string }
+  'emergency:resolved': { caseId: string; emergencyId?: string; ambulanceId?: string; outcome: 'accepted' | 'expired'; message?: string }
   'dispatch:offered': {
     attemptId: string
     caseId: string
@@ -35,6 +38,12 @@ export interface EventPayloads {
     attemptId: string
     caseId: string
     ambulanceId: string
+  }
+  'dispatch:cancelled': {
+    attemptId: string
+    caseId: string
+    ambulanceId?: string
+    reason?: string
   }
   'dispatch:reassigned': {
     caseId: string
