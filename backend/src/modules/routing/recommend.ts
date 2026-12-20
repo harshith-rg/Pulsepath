@@ -58,6 +58,7 @@ export interface RecommendationInput {
   severity: Severity
   candidates?: HospitalCandidate[]
   client?: PoolClient
+  prioritizeNearest?: boolean
 }
 
 export interface ScoredHospital {
@@ -256,8 +257,14 @@ export async function recommendHospital(input: RecommendationInput): Promise<Rec
     }
   )
 
-  // Sort: lower score wins; tie-break: lower distanceKm, then hospital name
+  // Sort: when prioritizeNearest is set, always select the nearest eligible
+  // hospital first; otherwise lower penalty-adjusted score wins.
   scoredList.sort((a, b) => {
+    if (input.prioritizeNearest) {
+      if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm
+      if (a.etaMinutes !== b.etaMinutes) return a.etaMinutes - b.etaMinutes
+      return a.hospital.name.localeCompare(b.hospital.name)
+    }
     if (a.score !== b.score) return a.score - b.score
     if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm
     return a.hospital.name.localeCompare(b.hospital.name)

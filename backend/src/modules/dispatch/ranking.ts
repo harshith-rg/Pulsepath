@@ -51,22 +51,21 @@ export async function rankCandidateAmbulances(
     WHERE a.status = 'available'
       AND a.lat IS NOT NULL
       AND a.lng IS NOT NULL
-      AND a.last_location_at >= now() - ($1 || ' seconds')::interval
+      AND (
+        a.last_location_at >= now() - ($1 || ' seconds')::interval
+        OR ($4::boolean = TRUE AND a.is_test = TRUE)
+      )
       AND ($2::boolean = TRUE OR a.id NOT IN (
         SELECT ambulance_id FROM dispatch_attempts WHERE emergency_id = $3
       ))
   `
 
-  let res = await db.query(query, [staleSeconds, allowPreviousAttempts, emergencyId])
+  let res = await db.query(query, [staleSeconds, allowPreviousAttempts, emergencyId, Boolean(env.SIMULATION_ENABLED)])
 
-  // Demo fleet fallback: imported Bengaluru demo ambulances may have valid GPS
-  // coordinates but stale telemetry timestamps. In simulation mode, do not leave
-  // a new emergency permanently unassigned solely because the demo GPS feed is
-  // older than LOCATION_STALE_SECONDS. Keep the availability and prior-attempt
-  // safeguards, and still rank by actual coordinates below.
+  // Demo fleet fallback: if no available units were found, release any idle
+  // demo ambulances not serving an active case; if still empty, create a
+  // virtual demo unit near the pickup point.
   if (res.rows.length === 0 && env.SIMULATION_ENABLED) {
-    // Demo GPS can be stale, so use the available demo fleet regardless of the
-    // telemetry age while retaining the one-active-case-per-ambulance rule.
     await db.query(
       `UPDATE ambulances a SET status = 'available', updated_at = now()
        WHERE a.is_test = TRUE
@@ -92,10 +91,6 @@ export async function rankCandidateAmbulances(
       [allowPreviousAttempts, emergencyId]
     )
 
-    // If all real demo units are already serving active demo cases, create a
-    // clearly identifiable virtual demo unit for this case. This is restricted
-    // to simulation mode; it prevents the dashboard from fabricating an
-    // acceptance without a persisted ambulance/dispatch_attempt row.
     if (res.rows.length === 0) {
       const virtual = await db.query(
         `INSERT INTO ambulances
@@ -123,6 +118,10 @@ export async function rankCandidateAmbulances(
   if (env.SIMULATION_ENABLED && res.rows.length < 5) {
     const missing = 5 - res.rows.length
     for (let index = 0; index < missing; index += 1) {
+      const angle = (index / Math.max(1, missing)) * Math.PI * 2
+      const radiusDeg = 0.015 + index * 0.004
+      const latOffset = Math.cos(angle) * radiusDeg
+      const lngOffset = Math.sin(angle) * radiusDeg
       const virtual = await db.query(
         `INSERT INTO ambulances
            (label, vehicle_number, driver_id, status, lat, lng, last_location_at, is_test)
@@ -130,11 +129,11 @@ export async function rankCandidateAmbulances(
            'AMB-SIM-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 4)),
            'DEMO-SIM-' || upper(replace(gen_random_uuid()::text, '-', '')),
            NULL, 'available',
-           $1 + ((random() - 0.5) * 0.02),
-           $2 + ((random() - 0.5) * 0.02), now(), TRUE
+           $1,
+           $2, now(), TRUE
          )
          RETURNING id, label, vehicle_number, driver_id, status, lat, lng, last_location_at, is_test`,
-        [pickup.lat, pickup.lng]
+        [pickup.lat + latOffset, pickup.lng + lngOffset]
       )
       res.rows.push(...virtual.rows)
     }
@@ -148,16 +147,22 @@ export async function rankCandidateAmbulances(
 
   if (candidates.length === 0) return []
 
-  // Filter by spatial radius and score with routing provider
+  // Filter by spatial radius and pre-sort by Haversine distance so we only
+  // compute road routes for the closest shortlist (keeps ranking fast even
+  // with hundreds of fleet units).
+  const shortlist = candidates
+    .map((amb) => ({
+      amb,
+      gcDist: calculateGreatCircleKm({ lat: amb.lat, lng: amb.lng }, pickup),
+    }))
+    .filter(({ gcDist }) => gcDist <= maxRadiusKm || env.SIMULATION_ENABLED)
+    .sort((a, b) => a.gcDist - b.gcDist || a.amb.label.localeCompare(b.amb.label))
+    .slice(0, 10)
+
   const routing = getRoutingProvider()
   const scored: CandidateAmbulance[] = []
 
-  for (const amb of candidates) {
-    const gcDist = calculateGreatCircleKm({ lat: amb.lat, lng: amb.lng }, pickup)
-    if (gcDist > maxRadiusKm && !env.SIMULATION_ENABLED) {
-      continue
-    }
-
+  for (const { amb, gcDist } of shortlist) {
     const route = await routing.route({ lat: amb.lat, lng: amb.lng }, pickup)
     amb.distanceKm = gcDist
     amb.etaMinutes = route.durationMin

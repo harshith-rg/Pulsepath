@@ -97,7 +97,6 @@ export default function LiveTrafficMap({
             <span><i style={{ background: TRAFFIC_COLORS.free }} />Clear</span>
             <span><i style={{ background: TRAFFIC_COLORS.moderate }} />Slow (yellow)</span>
             <span><i style={{ background: TRAFFIC_COLORS.heavy }} />Heavy (red)</span>
-            <span><i style={{ background: TRAFFIC_COLORS.severe }} />Standstill</span>
           </>
         )}
         <small>{engineName === 'google' ? 'Google Maps · ' : ''}{trafficLabel}{notice ? ` · ${notice}` : ''}</small>

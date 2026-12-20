@@ -15,7 +15,8 @@
     "db:reset": "tsx src/db/reset.ts",
     "smoke": "tsx tests/smoke.ts",
     "routing:compare": "tsx src/modules/routing/compare.ts",
-    "db:import-hospitals": "tsx src/db/importHospitals.ts"
+    "db:import-hospitals": "tsx src/db/importHospitals.ts",
+    "db:import-ambulances": "tsx src/db/importAmbulances.ts"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

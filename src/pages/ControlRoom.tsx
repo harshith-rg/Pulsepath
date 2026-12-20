@@ -847,8 +847,8 @@ export default function ControlRoom() {
             {/* Assigned Fleet Unit */}
             <div className="cr-assigned-unit">
               {r.assignedAmbulance ? (
-                <div className="unit-badge">
-                  <span>🚑 {r.assignedAmbulance.id}</span>
+                <div className="unit-badge" title={`Fleet record: ${r.assignedAmbulance.id}${r.assignedAmbulance.vehicleNumber ? ` · Registration: ${r.assignedAmbulance.vehicleNumber}` : ''}`}>
+                  <span>🚑 {r.assignedAmbulance.label || r.assignedAmbulance.vehicleNumber || 'Ambulance assigned'}</span>
                   <small>{r.assignedAmbulance.driver}</small>
                 </div>
               ) : (

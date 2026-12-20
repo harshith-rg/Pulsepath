@@ -197,10 +197,10 @@ export async function offerNext(caseCodeOrId: string): Promise<DispatchOffer | n
       }
     }
 
-    // Demo simulation: keep the full 20-second countdown visible, then let one
-    // randomly selected ambulance accept during the response window. All other
-    // offers are terminated by acceptAttempt's atomic cancellation transaction.
-    const winner = allOffers[Math.floor(Math.random() * allOffers.length)]
+    // Demo simulation: keep the countdown visible, then automatically accept
+    // the nearest ranked ambulance (allOffers[0]) during the response window.
+    // All other offers are terminated by acceptAttempt's atomic cancellation transaction.
+    const winner = allOffers[0]
     if (winner) {
       // Randomly respond 8–14 seconds after dispatch so the countdown is visible
       // for long enough before the winning ambulance is accepted.

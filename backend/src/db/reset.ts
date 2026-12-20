@@ -3,6 +3,7 @@ import { pool } from './pool'
 import { runMigrations } from './migrate'
 import { seed } from './seed'
 import { importHospitals } from './importHospitals'
+import { importAmbulances } from './importAmbulances'
 import { logger } from '../utils/logger'
 
 // Wipes EVERYTHING in the database, rebuilds the schema, and loads demo data.
@@ -14,7 +15,8 @@ async function reset() {
   await runMigrations()
   await seed()
   await importHospitals()
-  logger.info('Reset complete with demo accounts, 12 simulated ambulances, and supplied real-world hospital directory records.')
+  await importAmbulances()
+  logger.info('Reset complete with demo accounts, simulated ambulances, and supplied real-world hospital directory records.')
 }
 
 reset()

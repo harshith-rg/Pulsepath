@@ -283,6 +283,7 @@ routingRouter.post('/routing/recommend-hospital', validate({ body: recommendHosp
       pickup,
       emergencyType: (emergencyType || 'other') as EmergencyTypeId,
       severity: (severity || 'medium') as Severity,
+      prioritizeNearest: true,
     })
 
     if (!fallback.recommended) {
